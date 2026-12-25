@@ -121,11 +121,14 @@ Build and load:
    `extension/dist`. After a rebuild press the reload button on the extension's card.
 3. Start the relay (see [Run the relay locally](#run-the-relay-locally); `AUTH_DISABLED=1` is needed until sign-in).
 4. Open a page with a video, click the **Samjhao icon** in the toolbar (or press **Alt+Shift+S**). The icon's badge
-   shows `ON` while live; click it again to stop. The round launcher over the video opens a small panel with
-   Start/Stop, spoken language, subtitle language, subtitle size, "Original volume", status and remaining free minutes.
+   shows `ON` while live; click it again to stop. A slim bar across the top edge of the video holds every
+   control in one row: the "स" chip (collapse/expand, with the state dot), Start/Stop, spoken language → subtitle
+   language, subtitle size, "Original volume", Sketch, Side view, and the status with remaining free minutes. The
+   chip collapses the bar to itself (Escape in the bar does too; remembered as `barCollapsed`); while live the bar
+   fades after 3 s without pointer movement. Narrow videos get two rows, and below 420 px no size or volume controls.
 
 Chrome lets an extension capture a tab only after it was invoked on that tab, so the first start on a tab must come
-from the toolbar icon or the shortcut; after that the panel's Start button also works.
+from the toolbar icon or the shortcut; after that the bar's Start button also works.
 
 Settings (`chrome.storage.local`, also on the extension's Options page): relay URL (default `ws://localhost:8787`,
 with a "Test connection" button that calls `/healthz`), dev user name (sent as `devUser`), two language controls, "Spoken
@@ -136,7 +139,8 @@ while captured; "Original volume" sets its level (this is what voice dubbing wil
 Parts: the service worker (`background.ts`) starts and stops sessions and keeps their state in
 `chrome.storage.session`; the offscreen document (`offscreen.ts`, `pcm-worklet.ts`) owns the tab audio and the
 WebSocket, resampling to 16 kHz mono and sending 3,200-byte frames after `ready` (never more than 2 s held); the
-content script (`content.ts`, `ui.ts`) draws the launcher, panel and subtitles inside one closed shadow root, and
+content script (`content.ts`, `ui.ts`, `bar.ts`) draws the bar and subtitles inside one closed shadow root (and
+removes its UI when the extension is reloaded, or a stale one from an earlier instance on start-up), and
 moves inside a fullscreen element when the page goes fullscreen (players that fullscreen the bare `<video>` element,
 rather than a container as YouTube does, show no overlay in fullscreen: nothing can be drawn inside a `<video>`).
 Videos inside iframes are not handled yet. Only one tab is captured at a time. The extension
@@ -147,5 +151,5 @@ Placeholders, both marked "coming soon": **Sketch** pauses the video and lays a 
 the paused video to ask for an explanation comes later); **Side view** opens Chrome's side panel with empty
 Transcript, Explain and Quiz sections.
 
-Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings, the language list and the
-built manifest; the extension itself is loaded and tried in Chrome on the host.
+Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings, the bar's layout mode and
+fade rules, the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.

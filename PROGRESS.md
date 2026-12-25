@@ -35,8 +35,11 @@ Added:
 - Extension tests: resampler, subtitle state (order, expiry, injected clock), error messages, settings, language
   list against the relay's, built manifest references.
 
-- Separate "Spoken language" (default Auto-detect, `source`) and "Subtitles in" (`target`) controls in the popover
-  and Options page; the live status shows the detected language; error `bad_source` has a plain message.
+- Separate "Spoken language" (default Auto-detect, `source`) and "Subtitles in" (`target`) controls in the in-page
+  UI and Options page; the live status shows the detected language; error `bad_source` has a plain message.
+- In-page controls moved to a slim top bar over the video (collapsible chip saved as `barCollapsed`, fades while
+  live, wraps on narrow videos), replacing the earlier floating button and panel. A reloaded extension's stale UI is
+  removed, and the content script tears itself down when its extension context is gone.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down).

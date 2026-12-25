@@ -3,30 +3,65 @@
 import { isMessageTo, type RelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
 import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings, type Settings } from './settings.js';
 import { SubtitleState } from './subtitles.js';
-import { Overlay, type Rect } from './ui.js';
+import { HOST_ATTR, Overlay, type Rect } from './ui.js';
 
 const MIN_W = 200;
 const MIN_H = 120;
 const RESCAN_MS = 2_000;
 const VOLUME_SAVE_MS = 100;
 
-// One overlay per page, even if the script is injected twice.
-const MARK = '__samjhaoLoaded';
+// One overlay per page: a second injection, or a new instance after the extension was reloaded, first tears down
+// the earlier one (when it is still reachable) and removes any host element it left behind.
+const MARK = '__samjhaoTeardown';
 const w = window as unknown as Record<string, unknown>;
-if (!w[MARK]) {
-  w[MARK] = true;
-  main();
+const previous = w[MARK];
+if (typeof previous === 'function') {
+  try {
+    (previous as () => void)();
+  } catch {
+    // the earlier instance is gone; its host is removed below
+  }
+}
+for (const stale of document.querySelectorAll(`[${HOST_ATTR}]`)) stale.remove();
+w[MARK] = main();
+
+/** False once the extension was reloaded or removed: every chrome.* call would throw from then on. */
+function extensionAlive(): boolean {
+  try {
+    return chrome.runtime?.id !== undefined;
+  } catch {
+    return false;
+  }
 }
 
-function main(): void {
+function main(): () => void {
   let video: HTMLVideoElement | null = null;
   let session: Session = { state: 'idle', tabId: null, sourceLang: 'auto', targetLang: 'hi-IN', code: null };
   let thisTab = false;
   const subtitles = new SubtitleState({ now: () => performance.now() });
   let subtitleTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+
+  /** Runs a chrome.* call; when the extension context is gone, the whole UI is removed instead. */
+  const guard = <T>(call: () => Promise<T>): Promise<T | undefined> => {
+    if (stopped) return Promise.resolve(undefined);
+    if (!extensionAlive()) {
+      teardown();
+      return Promise.resolve(undefined);
+    }
+    try {
+      return call().catch(() => {
+        if (!extensionAlive()) teardown();
+        return undefined;
+      });
+    } catch {
+      if (!extensionAlive()) teardown();
+      return Promise.resolve(undefined);
+    }
+  };
 
   const send = (msg: ToBackground): void => {
-    chrome.runtime.sendMessage(msg).catch(() => undefined);
+    void guard(() => chrome.runtime.sendMessage(msg));
   };
 
   let pendingPatch: Partial<Settings> = {};
@@ -35,7 +70,7 @@ function main(): void {
     saveTimer = undefined;
     const patch = pendingPatch;
     pendingPatch = {};
-    void saveSettings(patch).catch(() => undefined);
+    void guard(() => saveSettings(patch));
   };
 
   const overlay = new Overlay({
@@ -100,33 +135,24 @@ function main(): void {
     }
   };
 
-  chrome.runtime.onMessage.addListener((msg: unknown) => {
+  const onMessage = (msg: unknown): void => {
     if (!isMessageTo(msg, 'content')) return;
     if (msg.type === 'session') onSession(msg.session, true);
     else if (thisTab) onRelay(msg.event);
-  });
-
-  overlay.setSession(session, thisTab);
-  chrome.runtime
-    .sendMessage({ to: 'background', type: 'getState' } satisfies ToBackground)
-    .then((reply: StateReply | null) => {
-      if (reply) onSession(reply.session, reply.thisTab);
-    })
-    .catch(() => undefined);
+  };
 
   // ---- settings ----
 
-  void loadSettings().then((s) => overlay.setSettings(s));
-  chrome.storage.onChanged.addListener((changes, area) => {
+  const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
     if (area === 'local' && changes[SETTINGS_KEY]) overlay.setSettings(mergeSettings(changes[SETTINGS_KEY].newValue));
-  });
+  };
 
   // ---- placement ----
 
   const resizeObserver = new ResizeObserver(() => schedule());
   let frame = 0;
   const schedule = (): void => {
-    if (frame) return;
+    if (frame || stopped) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       update();
@@ -134,31 +160,74 @@ function main(): void {
   };
 
   const update = (): void => {
+    if (stopped) return;
     const next = pickVideo();
     if (next !== video) {
       if (video) resizeObserver.unobserve(video);
       video = next;
       if (video) resizeObserver.observe(video);
     }
-    overlay.layout(video ? visibleRect(video) : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    if (video) overlay.layout(visibleRect(video), true);
+    else overlay.layout({ left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }, false);
   };
 
-  window.addEventListener('scroll', schedule, { capture: true, passive: true });
-  window.addEventListener('resize', schedule, { passive: true });
-  // New or replaced videos (single-page sites) are picked up by a slow rescan, never per frame.
-  setInterval(() => {
-    if (!document.hidden) update();
-  }, RESCAN_MS);
-
   // A fullscreen element hides everything outside it, so the host moves inside it and back.
-  document.addEventListener('fullscreenchange', () => {
+  const onFullscreen = (): void => {
     const fs = document.fullscreenElement;
     const parent = fs && !(fs instanceof HTMLVideoElement) ? fs : document.documentElement;
     if (overlay.host.parentNode !== parent) parent.append(overlay.host);
     update();
+  };
+
+  // New or replaced videos (single-page sites) are picked up by a slow rescan, never per frame. The rescan also
+  // notices when the extension was reloaded, so a stale UI does not stay on the page.
+  const rescan = setInterval(() => {
+    if (!extensionAlive()) teardown();
+    else if (!document.hidden) update();
+  }, RESCAN_MS);
+
+  /** Removes the UI and stops every listener, observer and timer of this instance. */
+  function teardown(): void {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(rescan);
+    clearTimeout(subtitleTimer);
+    clearTimeout(saveTimer);
+    if (frame) cancelAnimationFrame(frame);
+    resizeObserver.disconnect();
+    window.removeEventListener('scroll', schedule, { capture: true });
+    window.removeEventListener('resize', schedule);
+    document.removeEventListener('fullscreenchange', onFullscreen);
+    try {
+      chrome.runtime.onMessage.removeListener(onMessage);
+      chrome.storage.onChanged.removeListener(onStorage);
+    } catch {
+      // the extension context is already gone, and its listeners with it
+    }
+    overlay.destroy();
+    if (w[MARK] === teardown) delete w[MARK];
+  }
+
+  window.addEventListener('scroll', schedule, { capture: true, passive: true });
+  window.addEventListener('resize', schedule, { passive: true });
+  document.addEventListener('fullscreenchange', onFullscreen);
+
+  overlay.setSession(session, thisTab);
+  void guard(async () => {
+    chrome.runtime.onMessage.addListener(onMessage);
+    chrome.storage.onChanged.addListener(onStorage);
+  });
+  void guard(() => chrome.runtime.sendMessage({ to: 'background', type: 'getState' } satisfies ToBackground)).then(
+    (reply: StateReply | null | undefined) => {
+      if (reply && !stopped) onSession(reply.session, reply.thisTab);
+    },
+  );
+  void guard(() => loadSettings()).then((s) => {
+    if (s && !stopped) overlay.setSettings(s);
   });
 
   update();
+  return teardown;
 }
 
 /** The largest video by on-screen area whose visible part is at least 200×120. */
