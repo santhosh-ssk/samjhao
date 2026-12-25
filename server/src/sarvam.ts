@@ -120,6 +120,8 @@ export function ttsMime(config: Config): string {
 export interface SynthesizeOptions {
   /** Defaults to `TTS_PACE`. */
   pace?: number;
+  /** Persona id; defaults to `TTS_SPEAKER`. */
+  speaker?: string;
   /** Override `TTS_CODEC` and `TTS_SAMPLE_RATE` (the stream fallback asks for PCM). */
   codec?: string;
   sampleRate?: number;
@@ -142,7 +144,7 @@ export async function synthesize(
     text,
     language_code: languageCode,
     model: config.ttsModel,
-    speaker: config.ttsSpeaker,
+    speaker: opts.speaker ?? config.ttsSpeaker,
     pace: opts.pace ?? config.ttsPace,
     speech_sample_rate: opts.sampleRate ?? config.ttsSampleRate,
     output_audio_codec: opts.codec ?? config.ttsCodec,
@@ -188,6 +190,8 @@ export const realTimers: TimerApi = {
 
 export interface StreamOptions {
   pace: number;
+  /** Persona id; defaults to `TTS_SPEAKER`. */
+  speaker?: string;
   /** Aborted by the caller (client gone): no fallback, the promise rejects. */
   signal: AbortSignal;
   onAttempt?: (chars: number) => void;
@@ -299,7 +303,7 @@ export async function synthesizeStream(
         text,
         language_code: languageCode,
         model: config.ttsModel,
-        speaker: config.ttsSpeaker,
+        speaker: opts.speaker ?? config.ttsSpeaker,
         pace: opts.pace,
         speech_sample_rate: config.ttsStreamSampleRate,
         output_audio_codec: 'linear16',
@@ -347,6 +351,7 @@ async function streamFallback(
     // `text` is already cut, so the characters reported match those sent
     const r = await synthesize(config, text, languageCode, opts.onAttempt, {
       pace: opts.pace,
+      ...(opts.speaker ? { speaker: opts.speaker } : {}),
       codec: 'linear16',
       sampleRate: config.ttsStreamSampleRate,
       once: true,

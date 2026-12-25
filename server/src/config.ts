@@ -1,3 +1,8 @@
+export interface Speaker {
+  readonly id: string;
+  readonly label: string;
+}
+
 export interface Config {
   readonly port: number;
   readonly sarvamApiKey: string;
@@ -24,7 +29,10 @@ export interface Config {
   /** Empty means the voice feature is off. */
   readonly ttsModel: string;
   readonly ttsUrl: string;
+  /** The default persona (also the first of `ttsSpeakers` unless that list puts it elsewhere). */
   readonly ttsSpeaker: string;
+  /** Personas a client may choose from; empty when voice is off. */
+  readonly ttsSpeakers: readonly Speaker[];
   /** Language codes speech can be made in. */
   readonly ttsLangs: ReadonlySet<string>;
   readonly ttsMaxChars: number;
@@ -86,6 +94,32 @@ function num(env: Env, name: string, def: number): number {
   return n;
 }
 
+/** A persona id, as accepted from `TTS_SPEAKER(S)` and from a client's `speaker`. */
+export const SPEAKER_ID = /^[A-Za-z0-9_:.-]{1,64}$/;
+const SPEAKER_LABEL = /^[\p{L}\p{M}\p{N} ()-]{1,40}$/u;
+const MAX_SPEAKERS = 30;
+
+/** `TTS_SPEAKERS` (`id=Label,...`) with the default persona put in front when it is missing. */
+function speakerList(env: Env, def: string): readonly Speaker[] {
+  if (def !== '' && !SPEAKER_ID.test(def)) throw new Error('Invalid value for TTS_SPEAKER: expected letters, digits and _ : . -');
+  const out: Speaker[] = [];
+  const raw = (env['TTS_SPEAKERS'] ?? '').trim();
+  if (raw !== '') {
+    for (const entry of raw.split(',')) {
+      const at = entry.indexOf('=');
+      const id = (at < 0 ? entry : entry.slice(0, at)).trim();
+      const label = at < 0 ? id : entry.slice(at + 1).trim();
+      if (!SPEAKER_ID.test(id) || !SPEAKER_LABEL.test(label) || out.some((s) => s.id === id)) {
+        throw new Error('Invalid TTS_SPEAKERS: expected comma-separated id=Label pairs, ids unique, labels up to 40 characters');
+      }
+      out.push({ id, label });
+    }
+  }
+  if (def !== '' && !out.some((s) => s.id === def)) out.unshift({ id: def, label: def });
+  if (out.length > MAX_SPEAKERS) throw new Error(`Invalid TTS_SPEAKERS: at most ${MAX_SPEAKERS} entries`);
+  return out;
+}
+
 const TTS_SAMPLE_RATES = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
 const TTS_STREAM_SAMPLE_RATES = [8000, 16000, 22050, 24000];
 
@@ -97,6 +131,7 @@ function loadTts(
   | 'ttsModel'
   | 'ttsUrl'
   | 'ttsSpeaker'
+  | 'ttsSpeakers'
   | 'ttsLangs'
   | 'ttsMaxChars'
   | 'ttsCodec'
@@ -130,11 +165,14 @@ function loadTts(
   if (!TTS_STREAM_SAMPLE_RATES.includes(streamRate)) {
     throw new Error(`Invalid number for TTS_STREAM_SAMPLE_RATE: expected one of ${TTS_STREAM_SAMPLE_RATES.join(', ')}`);
   }
+  const speaker = on ? required(env, 'TTS_SPEAKER') : (env['TTS_SPEAKER'] ?? '').trim();
   const maxCharsSet = (env['TTS_MAX_CHARS'] ?? '').trim() !== '';
   return {
     ttsModel,
     ttsUrl: str(env, 'TTS_URL', 'https://api.sarvam.ai/text-to-speech'),
-    ttsSpeaker: on ? required(env, 'TTS_SPEAKER') : (env['TTS_SPEAKER'] ?? '').trim(),
+    ttsSpeaker: speaker,
+    // a bad list fails start-up even while voice is off; with voice off no persona is offered
+    ttsSpeakers: speakerList(env, on ? speaker : '').filter(() => on),
     ttsLangs: on ? langList(env, 'TTS_LANGS') : new Set<string>(),
     ttsMaxChars: on || maxCharsSet ? positiveInt(env, 'TTS_MAX_CHARS') : 0,
     ttsCodec: codec,

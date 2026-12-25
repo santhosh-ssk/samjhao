@@ -63,7 +63,8 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
           const target = url.searchParams.get('target') ?? '';
           const source = url.searchParams.get('source') || 'auto';
           const voice = url.searchParams.get('voice') === '1';
-          const session = new Session(ws, { target, source, voice }, {
+          const speaker = url.searchParams.get('speaker');
+          const session = new Session(ws, { target, source, voice, ...(speaker ? { speaker } : {}) }, {
             config,
             limits,
             log,

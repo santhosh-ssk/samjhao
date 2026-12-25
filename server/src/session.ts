@@ -68,6 +68,8 @@ export interface SessionDeps {
 export interface SessionParams extends SttParams {
   /** The client asked for translated voice. */
   voice?: boolean;
+  /** The persona the client asked for; absent means the default. */
+  speaker?: string;
 }
 
 /** Per-sentence delays in ms on the relay's clock; the tts fields only when speech was requested. */
@@ -143,6 +145,8 @@ export class Session {
   /** Speech characters per second at pace 1.0, learned from this session's streamed audio. */
   private charsPerSec: number;
   private clientStats: ClientStats | undefined;
+  /** Position of the persona in use in `TTS_SPEAKERS`. */
+  private speakerIndex = 0;
 
   private userId = '';
   private stt: SttConnection | undefined;
@@ -196,6 +200,7 @@ export class Session {
       params.voice === true && deps.config.ttsModel !== '' && deps.config.ttsLangs.has(toTranslateCode(params.target));
     this.voiceStream = this.voiceOn && deps.config.ttsStreaming;
     this.lang = params.source;
+    this.speakerIndex = Math.max(0, deps.config.ttsSpeakers.findIndex((s) => s.id === this.speakerId()));
 
     ws.on('message', (data, isBinary) => this.onClientMessage(data as Buffer, isBinary));
     ws.on('close', () => void this.shutdown());
@@ -205,11 +210,20 @@ export class Session {
       void this.shutdown('bad_target');
       return;
     }
+    if (params.speaker !== undefined && !deps.config.ttsSpeakers.some((s) => s.id === params.speaker)) {
+      void this.shutdown('bad_speaker');
+      return;
+    }
     if (params.source !== 'auto' && !ALL_LANGS.has(params.source) && params.source !== 'or-IN') {
       void this.shutdown('bad_source');
       return;
     }
     this.authTimer = setTimeout(() => void this.shutdown('auth_timeout'), this.timers.authTimeoutMs);
+  }
+
+  /** The persona used for every synthesis of this session: the client's choice, else the default. */
+  private speakerId(): string {
+    return this.params.speaker ?? this.deps.config.ttsSpeaker;
   }
 
   /** Closes the session cleanly (usage is written). */
@@ -318,8 +332,15 @@ export class Session {
           remainingSeconds,
           voice: this.voiceOn,
           voiceStream: this.voiceStream,
+          ...(this.voiceOn
+            ? { voices: this.deps.config.ttsSpeakers.map(({ id, label }) => ({ id, label })), voiceId: this.speakerId() }
+            : {}),
         });
-        this.deps.log('session_start', { user: this.userId, target: this.params.target });
+        this.deps.log('session_start', {
+          user: this.userId,
+          target: this.params.target,
+          ...(this.voiceOn ? { speakerIndex: this.speakerIndex } : {}),
+        });
       },
       onPartial: (idx, text, lang) => this.onPartial(idx, text, lang),
       onFinal: (idx, text, lang) => this.onFinal(idx, text, lang),
@@ -549,6 +570,7 @@ export class Session {
       // metered when sent (each attempt), as for translation
       const r = await this.synthesizeFn(job.text, code, (chars) => this.meterTtsChars(chars), {
         pace,
+        speaker: this.speakerId(),
         signal: ctl.signal,
         onStatus: (s) => this.countStatus(s),
       });
@@ -586,6 +608,7 @@ export class Session {
     try {
       await this.synthesizeStreamFn(job.text, code, {
         pace,
+        speaker: this.speakerId(),
         signal: ctl.signal,
         // metered when sent (each attempt, fallback included)
         onAttempt: (chars) => this.meterTtsChars(chars),
