@@ -77,6 +77,9 @@ Added:
     `chrome.storage.session` only, never to a tab.
   - Offline tests: fake chunked stream endpoint with injected delays and a hand-moved clock; scheduler, frame parser
     and timing tests. Not yet tried against Sarvam or in a browser.
+  - Review fixes: the next streamed sentence starts only when under 2 s of audio is scheduled ahead (speech made
+    faster than real time no longer piles up, and the backlog rule applies); a sentence cut off for a slow client ends
+    as `tts_failed` on the fallback path too; `translateMs` uses the injected clock.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
