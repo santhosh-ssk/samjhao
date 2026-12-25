@@ -379,7 +379,7 @@ export class Session {
     this.ttsJobs.push({ id, text, state: 'waiting' });
     this.pumpSpeech();
     // staying live matters more than completeness: drop the oldest waiting sentence beyond the backlog
-    let waiting = this.ttsJobs.filter((j) => j.state === 'waiting');
+    const waiting = this.ttsJobs.filter((j) => j.state === 'waiting');
     while (waiting.length > MAX_TTS_WAITING) {
       const oldest = waiting.shift()!;
       oldest.state = 'done';

@@ -50,8 +50,20 @@ Added:
   session. The relay URL must be `wss://` (or `ws://` to this computer); audio set-up failures release the capture;
   a relay without `ready` within 10 s ends the session.
 
+- Subtitles switch, live Transcript tab and translated voice (branch `agent/voice`):
+  - Relay: Sarvam text-to-speech per translated sentence (`synthesize`, one retry after 300 ms, 20 s timeout), asked
+    for with `&voice=1`; `ready.voice`; `audio` messages sent after their `final`, in `id` order, `tts_failed` and
+    `skipped` errors; at most 2 requests in flight and 3 waiting per session. Speech characters are metered per attempt
+    (`ttsChars` in the usage record, in `costInr`, budgets and logs). All speech settings come from the environment
+    (`TTS_MODEL`, `TTS_SPEAKER`, `TTS_LANGS`, `TTS_MAX_CHARS`, ...); an unset `TTS_MODEL` turns the feature off.
+  - Extension: `showSubtitles` and `audioMode` settings and side-view controls; speech decoded and played in the
+    offscreen document with catch-up rates and the original turned down; a real Transcript tab backed by
+    `chrome.storage.session` with Copy, Clear and "Jump to latest"; status line when voice is unavailable.
+  - Tests added for the relay (fake speech endpoint) and for the extension's pure logic. The extension side is not
+    tried in a browser yet.
+
 Next:
-- Load and try the extension on the host (YouTube, fullscreen, language switch, relay down).
+- Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
 - Sign-in (replaces `AUTH_DISABLED` development users).
-- Voice dubbing (text-to-speech) and pause-and-explain / quiz.
+- Pause-and-explain / quiz.
 - Persistent `UsageStore`.
