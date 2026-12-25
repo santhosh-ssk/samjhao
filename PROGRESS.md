@@ -98,6 +98,10 @@ Added:
     longer takes a place in the backlog, the missing-`audio_end` wait starts at a sentence's turn, and a suspended
     audio context is resumed when voice arrives.
   - Offline tests for all of it (the live fixture among them). Not yet tried against Sarvam or in a browser.
+  - Review fixes: word alignment ignores tokens without letters or digits (a revised ` - ` no longer loses a word) and,
+    when the last emitted word is revised ("buy" to "by"), aligns on the words before it, so the next word is not
+    lost; the player waits 25 s (not 5 s) for a sentence's first frame, so a slow first byte or whole-clip fallback
+    still plays; the backlog pace test no longer depends on which of two requests reaches the fake server first.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).

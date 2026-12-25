@@ -131,9 +131,11 @@ alone: it goes out with the following text at that text's first such clause mark
 first. Text without a cut is still cut after 240 characters, at the last `, ` (when the piece is at least 60
 characters) or at a word boundary. Finally, when at least 8 words of the current utterance have been waiting longer
 than `SEGMENT_MAX_WAIT_MS` since the first of them was heard, they are cut at a word boundary leaving the newest 2
-words (the service still revises those); this is checked on every partial and on the relay's 5 s limit tick. Earlier
-words the service revises after a cut are followed by words, so no text is lost or sent twice. With
-`SEGMENT_CLAUSE_MIN_CHARS=0` and `SEGMENT_MAX_WAIT_MS=0` the cutting is exactly round 2's.
+words (the service still revises those); this is checked on every partial and on the relay's 5 s limit tick. Text
+the service revises after a cut is followed by words (letters and digits only, so a revised dash or quote does not
+matter); when the last emitted word itself is revised, the words before it are used and the revision, if it starts
+with the same letter, is skipped (a different word may be new speech and is kept). With
+`SEGMENT_CLAUSE_MIN_CHARS=0` and `SEGMENT_MAX_WAIT_MS=0` the cut rules are round 2's.
 
 Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.
@@ -232,7 +234,9 @@ sentence playing is converted to floats and scheduled straight after the previou
 starting after silence), and frames of later sentences are held until their turn. Ids need not start at 0 or follow
 each other: an id with no `audio_start` (such as a piece answered with `audio_end` `none`) holds nothing up, and a
 waiting sentence whose `audio_end` comes without any frame is done at once. A sentence ends with its
-`audio_end`, or 5 s after its last frame (or its turn, whichever is later) if that never comes; the next one's turn comes once less than 2 s of audio is
+`audio_end`, or, if that never comes, 5 s after its last frame or its turn, whichever is later (25 s when no frame
+has come yet: the relay may take 8 s to a first byte or fall back to a whole clip, and ends every request within 20
+s); the next one's turn comes once less than 2 s of audio is
 still scheduled ahead (it then follows without a gap), so speech made faster than real time waits and counts toward
 the backlog. Beyond 3 sentences waiting the oldest waiting one is
 discarded, and held audio is capped at 60 s (oldest sentence first). Whole clips (`voiceStream: false`) are decoded and

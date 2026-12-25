@@ -503,8 +503,10 @@ test('streamed speech: pace follows the backlog, the oldest waiting is skipped b
   assert.deepEqual(skipped.map((m) => m['id']), [2, 3]);
   open = true;
   for (const id of [0, 1, 4, 5, 6]) await r.c.waitFor((m) => m['type'] === 'audio_end' && m['id'] === id, `end ${id}`);
-  // ids 0 and 1 went out with nothing waiting; then 4 with two waiting, 5 with one, 6 with none
-  assert.deepEqual(speech.streamBodies.map((b) => b['pace']), [1, 1, 1.2, 1.1, 1]);
+  // ids 0 and 1 went out with nothing waiting; then 4 with two waiting, 5 with one, 6 with none (in sentence order:
+  // two requests leave together and may reach the fake server either way round)
+  const paceOf = (id: number): unknown => speech.streamBodies.find((b) => b['text'] === sentence(id))?.['pace'];
+  assert.deepEqual([0, 1, 4, 5, 6].map(paceOf), [1, 1, 1.2, 1.1, 1]);
   // skipped sentences get a timing without speech fields
   const t2 = await r.c.waitFor((m) => m['type'] === 'timing' && m['id'] === 2, 'timing 2');
   assert.equal(t2['ttsFirstMs'], undefined);
