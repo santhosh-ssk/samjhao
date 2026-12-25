@@ -215,20 +215,27 @@ export class Segmenter {
     return ch === '—' || ch === '–' || (ch === '-' && /\s/.test(text.charAt(at + 1)));
   }
 
+  // Aligned by words with letters or digits only, so a revised dash or quote is no part of a key.
   private locate(prefix: string, text: string): number {
     if (text.startsWith(prefix)) return prefix.length;
-    const pw = words(prefix);
-    const tw = words(text);
+    const pw = realWords(prefix);
+    const tw = realWords(text);
+    const near = (end: number): boolean => Math.abs(end - prefix.length) <= MAX_ALIGN_DISTANCE;
     for (const n of [4, 3, 2]) {
       if (pw.length < n) continue;
-      const key = pw.slice(-n).map((w) => w.text);
-      let best = -1;
-      for (let i = 0; i + n <= tw.length; i++) {
-        if (!key.every((k, j) => tw[i + j]?.text === k)) continue;
-        const end = tw[i + n - 1]?.end ?? 0;
-        if (best < 0 || Math.abs(end - prefix.length) < Math.abs(best - prefix.length)) best = end;
-      }
-      if (best >= 0 && Math.abs(best - prefix.length) <= MAX_ALIGN_DISTANCE) return best;
+      const k = match(pw.slice(-n), tw, prefix.length);
+      if (k >= 0 && near(tw[k]!.end)) return tw[k]!.end;
+    }
+    // The last emitted word itself was revised ("buy" to "by"): align on the words before it, then step past its
+    // revision when that starts with the same letter (otherwise it may be new speech, which must not be lost).
+    const last = pw[pw.length - 1];
+    for (const n of [3, 2]) {
+      if (last === undefined || pw.length < n + 1) continue;
+      const k = match(pw.slice(-n - 1, -1), tw, pw[pw.length - 2]!.end);
+      if (k < 0) continue;
+      const next = tw[k + 1];
+      const end = next !== undefined && next.text.charAt(0) === last.text.charAt(0) ? next.end : tw[k]!.end;
+      if (near(end)) return end;
     }
     let pos = Math.min(prefix.length, text.length);
     while (pos < text.length && !/\s/.test(text.charAt(pos))) pos++;
@@ -247,3 +254,15 @@ export class Segmenter {
 }
 
 const texts = (pieces: Piece[]): string[] => pieces.map((p) => p.text);
+
+/** Index in `tw` of the last word of the occurrence of `key` ending nearest `target`, or -1. */
+function match(key: Word[], tw: Word[], target: number): number {
+  const n = key.length;
+  let best = -1;
+  for (let i = 0; i + n <= tw.length; i++) {
+    if (!key.every((k, j) => tw[i + j]?.text === k.text)) continue;
+    const at = i + n - 1;
+    if (best < 0 || Math.abs(tw[at]!.end - target) < Math.abs(tw[best]!.end - target)) best = at;
+  }
+  return best;
+}

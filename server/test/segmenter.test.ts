@@ -264,6 +264,32 @@ test('the wait limit needs 8 pending words, restarts after a cut, and is off at 
   assert.deepEqual(off.onPartial(0, 'one two three four five six seven eight nine'), []);
 });
 
+test('the last cut word revised shorter or replaced: the next word is not lost', () => {
+  const { s, clock } = clocked();
+  s.onPartial(0, 'so we go to the market and buy some fish');
+  clock.t = 6_001;
+  assert.deepEqual(s.tickPieces(), [{ text: 'so we go to the market and buy', part: 'clause' }]);
+  assert.deepEqual(s.onPartial(0, 'so we go to the market and by some fresh fish'), []);
+  assert.deepEqual(s.onFinal(0, 'so we go to the market and by some fresh fish.'), ['some fresh fish.']);
+
+  const { s: s2, clock: c2 } = clocked();
+  s2.onPartial(0, 'so we go to the market and buy some fish');
+  c2.t = 6_001;
+  s2.tickPieces();
+  // a different word in its place may be new speech: kept rather than lost
+  assert.deepEqual(s2.onFinal(0, 'so we go to the market and get some fresh fish.'), ['get some fresh fish.']);
+});
+
+test('a revised dash after a dash cut loses no word', () => {
+  const { s } = clocked();
+  assert.deepEqual(s.onPartial(0, 'The idea is simple enough to state in a single line - but hard'), [
+    'The idea is simple enough to state in a single line -',
+  ]);
+  assert.deepEqual(s.onPartial(0, 'The idea is simple enough to state in a single line, but hard to see in general. So'), [
+    'but hard to see in general.',
+  ]);
+});
+
 test('a new utterance restarts the wait clock', () => {
   const { s, clock } = clocked();
   s.onPartial(0, 'one two three');
