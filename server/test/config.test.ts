@@ -61,9 +61,9 @@ test('language sets and model choice', () => {
   assert.equal(pickTranslateModel('en-IN', 'hi-IN', 'p', 'fb', new Set(['en-IN'])), 'fb');
 });
 
-test('server/defaults.env parses and is accepted by loadConfig', () => {
+test('server/defaults.conf parses and is accepted by loadConfig', () => {
   const env: Record<string, string> = {};
-  const raw = readFileSync(new URL('../../defaults.env', import.meta.url), 'utf8');
+  const raw = readFileSync(new URL('../../defaults.conf', import.meta.url), 'utf8');
   for (const line of raw.split('\n')) {
     if (line.trim() === '' || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
