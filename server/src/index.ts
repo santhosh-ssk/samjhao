@@ -59,7 +59,8 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
         try {
           const target = url.searchParams.get('target') ?? '';
           const source = url.searchParams.get('source') || 'auto';
-          const session = new Session(ws, { target, source }, { config, limits, log, timers: opts.timers });
+          const voice = url.searchParams.get('voice') === '1';
+          const session = new Session(ws, { target, source, voice }, { config, limits, log, timers: opts.timers });
           sessions.add(session);
           void session.done.then(() => sessions.delete(session));
         } catch {

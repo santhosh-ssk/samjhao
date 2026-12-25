@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadConfig } from '../src/config.js';
 import { ALL_LANGS, pickTranslateModel, toTranslateCode } from '../src/languages.js';
-import { testEnv } from './env.js';
+import { testEnv, ttsTestEnv } from './env.js';
 
 test('defaults and frozen object', () => {
   const c = loadConfig(testEnv());
@@ -50,6 +50,50 @@ test('TRANSLATE_MODE is optional', () => {
   assert.equal(loadConfig(testEnv()).translateMode, 'mode-test');
 });
 
+test('voice is off without TTS_MODEL and the rest of the TTS settings may be absent', () => {
+  for (const c of [loadConfig(testEnv()), loadConfig(testEnv({ TTS_MODEL: '  ' }))]) {
+    assert.equal(c.ttsModel, '');
+    assert.equal(c.ttsLangs.size, 0);
+  }
+  const c = loadConfig(testEnv());
+  assert.equal(c.ttsUrl, 'https://api.sarvam.ai/text-to-speech');
+  assert.equal(c.ttsCodec, 'mp3');
+  assert.equal(c.ttsSampleRate, 22050);
+  assert.equal(c.ttsPace, 1);
+  assert.equal(c.ttsInrPer1k, 3);
+});
+
+test('a set TTS_MODEL needs speaker, languages and limit, naming the missing one', () => {
+  const on = testEnv(ttsTestEnv);
+  const c = loadConfig(on);
+  assert.equal(c.ttsModel, 'tts-test');
+  assert.equal(c.ttsSpeaker, 'speaker-test');
+  assert.equal(c.ttsMaxChars, 2500);
+  assert.deepEqual([...c.ttsLangs], ['bn-IN', 'en-IN', 'hi-IN', 'ta-IN']);
+  for (const name of ['TTS_SPEAKER', 'TTS_LANGS', 'TTS_MAX_CHARS']) {
+    const without = { ...on };
+    delete without[name];
+    assert.throws(() => loadConfig(without), new RegExp(name), `missing ${name}`);
+    assert.throws(() => loadConfig({ ...without, [name]: '' }), new RegExp(name), `empty ${name}`);
+  }
+});
+
+test('invalid speech numbers fail start-up naming the variable', () => {
+  for (const [name, value] of [
+    ['TTS_MAX_CHARS', '0'],
+    ['TTS_MAX_CHARS', 'x'],
+    ['TTS_SAMPLE_RATE', '12345'],
+    ['TTS_SAMPLE_RATE', 'abc'],
+    ['TTS_PACE', '3'],
+    ['TTS_PACE', 'fast'],
+    ['TTS_INR_PER_1K', '-1'],
+    ['TTS_CODEC', 'flac'],
+  ] as const) {
+    assert.throws(() => loadConfig(testEnv({ ...ttsTestEnv, [name]: value })), new RegExp(name), `${name}=${value}`);
+    assert.throws(() => loadConfig(testEnv({ [name]: value })), new RegExp(name), `${name}=${value} with voice off`);
+  }
+});
+
 test('language sets and model choice', () => {
   const langs = loadConfig(testEnv()).translateLangs;
   assert.equal(ALL_LANGS.size, 23);
@@ -74,4 +118,5 @@ test('server/defaults.conf parses and is accepted by loadConfig', () => {
   assert.throws(() => loadConfig(env), /SARVAM_API_KEY/);
   const c = loadConfig({ ...env, SARVAM_API_KEY: 'k' });
   assert.ok(c.sttModel !== '' && c.translateModel !== '' && c.translateLangs.size > 0);
+  assert.ok(c.ttsModel !== '' && c.ttsSpeaker !== '' && c.ttsLangs.size === 11 && c.ttsMaxChars === 2500);
 });

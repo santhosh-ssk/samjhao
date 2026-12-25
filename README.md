@@ -1,8 +1,8 @@
 # Samjhao
 
 Samjhao is a Chrome extension (Manifest V3, TypeScript) that sits over any web video (YouTube first) and gives
-live translated subtitles in Indian languages, pause-and-explain by voice, and a quiz. Live speech-to-text,
-translation and (later) speech all come from **Sarvam AI**. Built for the Sarvam Year-End Hackathon.
+live translated subtitles in Indian languages, a live transcript, translated voice, pause-and-explain by voice, and a
+quiz. Live speech-to-text, translation and text-to-speech all come from **Sarvam AI**. Built for the Sarvam Year-End Hackathon.
 
 This repository contains the **relay server** (`server/`), the only component that talks to Sarvam AI, and the
 **Chrome extension** (`extension/`, see [Extension](#extension)), which captures tab audio, streams it to the relay and
@@ -17,8 +17,9 @@ draws the subtitles.
  │ PCM              │              │ segmenter (sentences)   │◀─ partial/ │ text (saaras:v4) │
  │ subtitles overlay│◀─ partial,  ─│ ordered finals          │   final ───└──────────────────┘
  │                  │   final,     │                         │  HTTPS     ┌──────────────────┐
- │                  │   usage      │ translate per sentence ─┼───────────▶│ translate        │
- └──────────────────┘              └─────────────────────────┘            │ (mayura:v1)      │
+ │ plays the voice  │◀─ audio      │ translate per sentence ─┼───────────▶│ translate        │
+ └──────────────────┘              │ speech per sentence ────┼─ HTTPS ───▶│ (mayura:v1)      │
+                                   └─────────────────────────┘            │ text-to-speech   │
                                                                           └──────────────────┘
 ```
 
@@ -50,6 +51,15 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `TRANSLATE_LANGS` | 11 codes, see file (defaults file) | comma-separated language codes the primary model supports; required |
 | `TRANSLATE_FALLBACK_MODEL` | `sarvam-translate:v1` (defaults file) | used when the source or target is outside `TRANSLATE_LANGS`; required |
 | `TRANSLATE_FALLBACK_MAX_CHARS` | `2000` (defaults file) | fallback model's input limit; required |
+| `TTS_MODEL` | see defaults file | Sarvam text-to-speech model; empty or unset switches the voice feature off (the relay still starts) |
+| `TTS_SPEAKER` | see defaults file | speaker, lower-case and specific to the model; required when `TTS_MODEL` is set |
+| `TTS_LANGS` | 11 codes, see file (defaults file) | comma-separated language codes speech can be made in; required when `TTS_MODEL` is set |
+| `TTS_MAX_CHARS` | `2500` (defaults file) | per-request input limit, longer text is cut at the last whitespace before it; required when `TTS_MODEL` is set |
+| `TTS_URL` | `https://api.sarvam.ai/text-to-speech` | overridable for tests |
+| `TTS_CODEC` | `mp3` | `mp3` (sent to clients as `audio/mpeg`) or `wav` (`audio/wav`) |
+| `TTS_SAMPLE_RATE` | `22050` | one of 8000, 16000, 22050, 24000, 32000, 44100, 48000 |
+| `TTS_PACE` | `1.0` | 0.5 to 2.0 |
+| `TTS_INR_PER_1K` | `3.0` | text-to-speech price per 1,000 characters |
 | `AUTH_DISABLED` | unset | `1` enables development users (sign-in is a later run) |
 | `USER_FREE_MINUTES` | `10` | free audio minutes per user, lifetime |
 | `DAILY_BUDGET_INR` | `200` | overall spend cap per UTC day |
@@ -63,7 +73,7 @@ Model names and model-specific limits live only in the environment, never in cod
 file" have no default in code: the committed, non-secret `server/defaults.conf` supplies them, and `pnpm start` loads
 it with `node --env-file=defaults.conf` (the path is relative to `server/`, which `pnpm --filter` uses as the working
 directory). A value already in the real environment wins over the file, so any of them can be overridden without
-editing it. A missing or empty required variable stops start-up with a message naming it.
+editing it. A missing or empty required variable, or an invalid number, stops start-up with a message naming it.
 
 Usage is kept in memory (a `UsageStore` interface allows a database later), so it resets on restart.
 
@@ -73,8 +83,9 @@ Usage is kept in memory (a `UsageStore` interface allows a database later), so i
 
 ## WebSocket protocol
 
-Endpoint: `/live?target=<code>&source=<code|auto>`. `target` must be one of the 23 supported language codes
-(e.g. `hi-IN`, `ta-IN`, `en-IN`); `source` defaults to `auto`. A bad target gets `bad_target`.
+Endpoint: `/live?target=<code>&source=<code|auto>[&voice=1]`. `target` must be one of the 23 supported language codes
+(e.g. `hi-IN`, `ta-IN`, `en-IN`); `source` defaults to `auto`. A bad target gets `bad_target`. `voice=1` asks for
+translated speech (see below).
 
 Client to relay:
 1. Text JSON `{"type":"auth","devUser":"name"}` within 5 seconds (else `auth_timeout`). With `AUTH_DISABLED=1`
@@ -88,9 +99,10 @@ Relay to client (text JSON):
 
 | Message | Meaning |
 |---|---|
-| `{"type":"ready","userId","remainingSeconds"}` | speech socket is open; start sending audio |
+| `{"type":"ready","userId","remainingSeconds","voice"}` | speech socket is open; start sending audio. `voice` is `true` only when `voice=1` was requested, `TTS_MODEL` is set and the target language is in `TTS_LANGS` |
 | `{"type":"partial","text","lang"}` | cumulative live transcript in the spoken language |
 | `{"type":"final","id","source":{"text","lang"},"translated":{"text","lang"}\|null,"translateMs"}` | one sentence; `id` rises by one, always in spoken order; `translated` is `null` when target is `en-IN` or equals the spoken language, or with `"error":"translate_failed"` |
+| `{"type":"audio","id","mime","data"}` or `{"type":"audio","id","error"}` | speech for the final with the same `id`, only when `ready.voice` is `true`: `data` is base64 audio, `mime` is `audio/mpeg` or `audio/wav` (from `TTS_CODEC`); `error` is `tts_failed` or `skipped` |
 | `{"type":"usage","usedSeconds","remainingSeconds","sessionInr"}` | every 30 s and at session end |
 | `{"type":"error","code","message"}` | then the socket closes |
 
@@ -102,8 +114,21 @@ continues. Text without a sentence boundary is cut after 240 characters, at the 
 Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.
 
-Translated characters are metered when sent, including retries, so a translation still in flight when the client
-leaves is already counted.
+Translated voice: after sending a `final` whose shown text is in the target language (the translation, or the source
+text when the target is `en-IN`), the relay makes speech for it with Sarvam's text-to-speech endpoint, one request per
+sentence, and sends the `audio` message after that `final`. A final that was not translated because the spoken
+language equals the target gets no audio. Audio messages are sent in `id` order. Staying live matters more than
+completeness: at most 2 speech requests run per session, and when more than 3 sentences are waiting the oldest waiting
+one is dropped and reported as `skipped`. A failed request (one retry after 300 ms on 429 or 5xx, 20 s timeout) is
+reported as `tts_failed`. Sentences still waiting when the session ends are abandoned. No `audio` message is ever sent
+when `ready.voice` is `false`.
+
+Speech counts toward the rupee budgets, not toward a user's free minutes (those are audio seconds; speech length
+follows from the audio that was allowed).
+
+Translated and spoken characters are metered when sent, including retries, so a request still in flight when the
+client leaves is already counted. The usage record has `ttsChars`; the rupee cost adds `ttsChars / 1000 *
+TTS_INR_PER_1K`, and budgets and `sessionInr` include it. Logs carry `ttsChars` per session.
 
 Logs are single-line JSON on stdout (user id, target, seconds, rupees); never audio, transcript text or the key.
 `SIGTERM` closes all sessions (usage written) and exits.
@@ -135,9 +160,24 @@ The **side view** (`sidepanel.html`) holds every control. At the top: Start/Stop
 (detected) → Tamil", remaining free minutes, error messages). Start/Stop acts on the active tab of the side view's
 window; a session on another tab is shown as "Live on another tab", with Stop. Below are five tabs: **Settings**
 (selected first), **Sketch**, **Transcript**, **Explain** and **Quiz**. Settings holds "Spoken language" (Auto-detect
-first, sent as `source`), "Subtitles in" (default Hindi, sent as `target`), subtitle size, "Original volume" and a link
-to the Options page. Changes are saved at once and apply to a live session at once: a language change reconnects to
-the relay and keeps the capture. The other four tabs are placeholders ("Coming soon").
+first, sent as `source`), "Subtitles in" (default Hindi, sent as `target`), a "Subtitles on video" switch (on by
+default; off hides the subtitle box only, the round button stays), "Audio" ("Original", the default, or "Translated
+voice"), subtitle size, "Original volume" and a link to the Options page. Changes are saved at once and apply to a
+live session at once: a language or audio change reconnects to the relay and keeps the capture. **Transcript** lists
+the current session's sentences in order, each with the original small and dim above the translation (the original
+alone when there is none), newest at the bottom; it follows the newest line unless you scroll up, when a "Jump to
+latest" button appears. "Copy" puts the translated lines on the clipboard as plain text and "Clear" empties the list.
+The list (at most 500 sentences, the oldest dropped) is kept by the service worker in `chrome.storage.session`, which
+content scripts cannot read, and is emptied when a new session starts. Sketch, Explain and Quiz are placeholders
+("Coming soon").
+
+Translated voice: with "Translated voice" the extension adds `&voice=1` to the relay URL. When the relay answers
+`ready` with `voice: true`, each `audio` message is decoded in the offscreen document and played one clip at a time
+in `id` order, and the original audio is turned down to at most 15% (never above your "Original volume"). With 2 clips
+waiting the next plays at 1.15× speed, with 3 at 1.3×, and beyond 3 the oldest waiting clip is dropped. Stop, an
+error, a language change or an audio change clear the queue and cut the current clip. If voice was asked for but the
+relay says `voice: false`, the original stays at full volume and the status reads "Voice isn't available for
+Urdu; showing subtitles." (with the subtitle language's name). Audio goes only to the offscreen document, never to the page's content script.
 
 Chrome lets an extension capture a tab only after it was invoked on that tab, so the first start on a tab must come
 from the toolbar icon or the shortcut ("Click the Samjhao icon in the toolbar (or press Alt+Shift+S) on the video's tab
@@ -149,7 +189,7 @@ on this page."
 Options page (`chrome.storage.local`, like all settings): relay URL (default `ws://localhost:8787`; `wss://`, or
 `ws://` only for `localhost`, `127.0.0.1` or `[::1]`, so tab audio never crosses a network unencrypted; a "Test
 connection" button calls `/healthz`), dev user name (sent as `devUser`), and the language and size settings again. The
-tab stays audible while captured; "Original volume" sets its level (this is what voice dubbing will use).
+tab stays audible while captured; "Original volume" sets its level (translated voice turns it down from there).
 
 Parts: the service worker (`background.ts`) starts and stops sessions and keeps their state in
 `chrome.storage.session`; the offscreen document (`offscreen.ts`, `pcm-worklet.ts`) owns the tab audio and the
@@ -166,7 +206,7 @@ check), and sends nothing about the page.
 Protection against the page: a web page can make its content script send messages, so the content script may send
 only `getState` and `openSidePanel`, and writes no settings; the service worker answers only those from a tab, and only
 from the top frame of an active page (not one being prerendered or held in the back/forward cache; such a page asks
-again once it is shown). `start` and `stop` are
+again once it is shown). `start`, `stop` and `clearTranscript` are
 accepted only from the side view, offscreen events only from the offscreen document, and the offscreen document
 listens only to the service worker. In-page handlers ignore events the page made up (`isTrusted` false). Each start has
 a random session id that the offscreen document echoes; late messages from an earlier session are dropped. A session
@@ -175,4 +215,5 @@ state again.
 
 Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings and relay URL rules, the
 message guard and session-id filter, the button's visibility, position and fade rules, the side view's status line,
-the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.
+the relay message parser (including audio), the voice rules (playback rate and drop, original volume while the voice
+speaks), the transcript list (order, cap, clear, plain-text export), the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.

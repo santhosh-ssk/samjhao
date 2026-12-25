@@ -2,6 +2,9 @@ import { isLanguage } from './languages.js';
 
 export type SubtitleSize = 'small' | 'medium' | 'large';
 
+/** `original`: the tab's own audio. `translated`: Sarvam's voice for each translated sentence, original turned down. */
+export type AudioMode = 'original' | 'translated';
+
 export interface Settings {
   relayUrl: string;
   /** Spoken language: `"auto"` or a code from `languages.ts`. */
@@ -10,6 +13,9 @@ export interface Settings {
   devUser: string;
   subtitleSize: SubtitleSize;
   originalVolume: number;
+  /** Draw the subtitle box over the video. */
+  showSubtitles: boolean;
+  audioMode: AudioMode;
 }
 
 export const AUTO_LANG = 'auto';
@@ -24,6 +30,8 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   devUser: 'anonymous',
   subtitleSize: 'medium',
   originalVolume: 1,
+  showSubtitles: true,
+  audioMode: 'original',
 };
 
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
@@ -72,6 +80,8 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof r.originalVolume === 'number' && Number.isFinite(r.originalVolume)) {
     s.originalVolume = Math.min(1, Math.max(0, r.originalVolume));
   }
+  if (typeof r.showSubtitles === 'boolean') s.showSubtitles = r.showSubtitles;
+  if (r.audioMode === 'original' || r.audioMode === 'translated') s.audioMode = r.audioMode;
   return s;
 }
 
@@ -87,9 +97,10 @@ export function sameLanguage(sourceLang: string, targetLang: string): boolean {
   return sourceLang !== AUTO_LANG && sourceLang === targetLang;
 }
 
-/** The relay's live socket URL for a pair of languages. */
-export function buildRelayUrl(relayUrl: string, targetLang: string, sourceLang: string): string {
-  return `${relayUrl}/live?target=${encodeURIComponent(targetLang)}&source=${encodeURIComponent(sourceLang)}`;
+/** The relay's live socket URL for a pair of languages; `voice` asks the relay for translated speech. */
+export function buildRelayUrl(relayUrl: string, targetLang: string, sourceLang: string, voice = false): string {
+  const url = `${relayUrl}/live?target=${encodeURIComponent(targetLang)}&source=${encodeURIComponent(sourceLang)}`;
+  return voice ? `${url}&voice=1` : url;
 }
 
 export async function loadSettings(): Promise<Settings> {

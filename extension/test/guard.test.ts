@@ -10,7 +10,7 @@ const content: SenderInfo = { id: ID, tab: TAB, frameId: 0, url: 'https://www.yo
 const sidePanel: SenderInfo = { id: ID, url: `${BASE}sidepanel.html` };
 const offscreen: SenderInfo = { id: ID, url: `${BASE}offscreen.html` };
 
-const ALL = ['start', 'stop', 'getState', 'openSidePanel', 'offscreenStatus', 'offscreenRelay', 'setVolume', 'setLanguages', 'nonsense'];
+const ALL = ['start', 'stop', 'clearTranscript', 'getState', 'openSidePanel', 'offscreenStatus', 'offscreenRelay', 'setVolume', 'setLanguages', 'nonsense'];
 const accepted = (sender: SenderInfo): string[] => ALL.filter((t) => acceptMessage(t, sender, ID));
 
 test('a content script may only ask for the state and open the side view', () => {
@@ -18,9 +18,9 @@ test('a content script may only ask for the state and open the side view', () =>
   assert.deepEqual(accepted(content), ['getState', 'openSidePanel']);
 });
 
-test('the side view may start and stop, and nothing else', () => {
+test('the side view may start, stop and clear the transcript, and nothing else', () => {
   assert.equal(senderKind(sidePanel, ID), 'page');
-  assert.deepEqual(accepted(sidePanel), ['start', 'stop']);
+  assert.deepEqual(accepted(sidePanel), ['start', 'stop', 'clearTranscript']);
 });
 
 test('offscreen events only from the offscreen document', () => {
@@ -32,7 +32,7 @@ test('offscreen events only from the offscreen document', () => {
 test('a tab sender can never send page or offscreen messages, whatever its URL says', () => {
   for (const url of [`${BASE}sidepanel.html`, `${BASE}offscreen.html`, 'https://evil.example/']) {
     const s = { ...content, url };
-    for (const t of ['start', 'stop', 'offscreenStatus', 'offscreenRelay']) assert.equal(acceptMessage(t, s, ID), false, `${t} ${url}`);
+    for (const t of ['start', 'stop', 'clearTranscript', 'offscreenStatus', 'offscreenRelay']) assert.equal(acceptMessage(t, s, ID), false, `${t} ${url}`);
   }
   // an extension page opened in a tab is neither the side view nor a content script
   assert.equal(senderKind({ ...content, url: `${BASE}sidepanel.html` }, ID), null);

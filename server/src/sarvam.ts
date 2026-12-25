@@ -95,6 +95,68 @@ export function openStt(config: Config, params: SttParams, handlers: SttHandlers
   };
 }
 
+export interface SynthesizeResult {
+  /** Base64 audio in the configured codec. */
+  audio: string;
+  /** Characters sent to the service (for metering). */
+  chars: number;
+}
+
+/** Cuts `text` to at most `max` characters, at the last whitespace before the limit when there is one. */
+export function cutAtWhitespace(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  if (/\s/.test(text.charAt(max))) return head.trimEnd(); // the limit falls on a word boundary
+  const at = head.search(/\s\S*$/);
+  return (at > 0 ? head.slice(0, at) : head).trimEnd();
+}
+
+export function ttsMime(config: Config): string {
+  return config.ttsCodec === 'wav' ? 'audio/wav' : 'audio/mpeg';
+}
+
+export async function synthesize(
+  config: Config,
+  input: string,
+  languageCode: string,
+  onAttempt?: (chars: number) => void,
+): Promise<SynthesizeResult> {
+  const text = cutAtWhitespace(input, config.ttsMaxChars);
+  const body = JSON.stringify({
+    text,
+    language_code: languageCode,
+    model: config.ttsModel,
+    speaker: config.ttsSpeaker,
+    pace: config.ttsPace,
+    speech_sample_rate: config.ttsSampleRate,
+    output_audio_codec: config.ttsCodec,
+  });
+
+  for (let attempt = 0; ; attempt++) {
+    onAttempt?.(text.length);
+    const res = await fetch(config.ttsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'api-subscription-key': config.sarvamApiKey },
+      body,
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { audios?: unknown };
+      const first = Array.isArray(json.audios) ? (json.audios[0] as unknown) : undefined;
+      if (typeof first !== 'string' || first === '') throw new Error('tts: malformed response');
+      return { audio: first, chars: text.length };
+    }
+    const retryable = res.status === 429 || res.status >= 500;
+    if (retryable && attempt === 0) {
+      await res.body?.cancel();
+      await sleep(300);
+      continue;
+    }
+    const raw = (await res.text()).split(config.sarvamApiKey).join('[redacted]');
+    throw new Error(`tts failed: HTTP ${res.status}: ${raw.slice(0, 200)}`);
+  }
+}
+
 export function translateInputLimit(config: Config, model: string): number {
   return model === config.translateModel ? config.translateMaxChars : config.translateFallbackMaxChars;
 }
