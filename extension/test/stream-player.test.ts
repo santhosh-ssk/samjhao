@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   END_WAIT_MS,
   LEAD_S,
+  MAX_AHEAD_S,
   MAX_HELD_S,
   StreamScheduler,
   int16ToFloat32,
@@ -179,6 +180,26 @@ test('ended sentences already held play through when their turn comes', () => {
   s.end(0);
   assert.deepEqual(played.map((p) => p.id), [1, 2]);
   assert.equal(s.currentId(), 2);
+});
+
+test('speech made faster than real time waits its turn, so the backlog rule holds; then plays on seamlessly', () => {
+  const { s, played, discarded, clock } = setup();
+  // every sentence (3 s of audio) arrives whole, audio_end included, long before it could have played
+  for (const id of [0, 1, 2, 3, 4]) {
+    s.start(id, RATE);
+    s.chunk(id, chunk(3_000, id));
+    s.end(id);
+  }
+  assert.deepEqual(played.map((p) => p.id), [0], 'only the first is scheduled: 3 s ahead is more than enough');
+  assert.equal(s.currentId(), null);
+  assert.deepEqual(s.waitingIds(), [2, 3, 4], 'beyond 3 waiting, the oldest waiting (1) was discarded');
+  assert.deepEqual(discarded, [1]);
+  s.tick();
+  assert.equal(played.length, 1, 'still more than MAX_AHEAD_S scheduled');
+  clock.audio = 10 + LEAD_S + 3 - MAX_AHEAD_S + 0.01; // under MAX_AHEAD_S left to play
+  s.tick();
+  assert.deepEqual(played.map((p) => p.id), [0, 2]);
+  assert.ok(close(played[1]!.at, 10 + LEAD_S + 3), 'straight after the previous sentence, no lead');
 });
 
 test('Int16 to Float32 at the extremes', () => {

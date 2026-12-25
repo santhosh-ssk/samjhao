@@ -11,7 +11,7 @@ import {
 } from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
 import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
-import { END_WAIT_MS, StreamScheduler, int16ToFloat32, parseAudioFrame, type PlayOp } from './stream-player.js';
+import { StreamScheduler, TICK_MS, int16ToFloat32, parseAudioFrame, type PlayOp } from './stream-player.js';
 import { TimingJoin, parseTiming, type SentenceTiming } from './timing.js';
 import { base64ToBytes, clipsToDrop, originalGain } from './voice.js';
 
@@ -222,14 +222,17 @@ function onAudioFrame(r: Relay, data: ArrayBuffer): void {
 function onStreamStart(r: Relay, id: number, sampleRate: number): void {
   if (!streamOn(r)) return;
   scheduler.start(id, sampleRate);
-  // releases a sentence whose audio_end never comes; runs only while there is something to play
-  streamTick ??= setInterval(() => {
-    scheduler.tick();
-    if (scheduler.idle()) {
-      clearInterval(streamTick);
-      streamTick = undefined;
-    }
-  }, END_WAIT_MS / 10);
+  // starts the next sentence as audio plays down and releases one whose audio_end never comes; runs only while there
+  // is something to play
+  streamTick ??= setInterval(tickStream, TICK_MS);
+}
+
+function tickStream(): void {
+  scheduler.tick();
+  if (scheduler.idle()) {
+    clearInterval(streamTick);
+    streamTick = undefined;
+  }
 }
 
 function playChunk(op: PlayOp): void {
@@ -243,6 +246,7 @@ function playChunk(op: PlayOp): void {
   src.onended = () => {
     streamSources.delete(src);
     src.disconnect();
+    scheduler.tick(); // a chunk played out: the next sentence may start (timers may be throttled)
   };
   streamSources.add(src);
   src.start(op.at);

@@ -10,6 +10,13 @@ export const END_WAIT_MS = 5_000;
 export const MAX_WAITING = 3;
 /** Audio held for later sentences, in seconds, in total; beyond it the oldest held sentence is discarded. */
 export const MAX_HELD_S = 60;
+/**
+ * The next sentence's turn comes only when less than this much audio is scheduled ahead, so speech made faster than
+ * real time waits (and counts toward the backlog) instead of piling up ahead of the video.
+ */
+export const MAX_AHEAD_S = 2;
+/** How often the caller should call `tick()` while not idle. */
+export const TICK_MS = 100;
 
 /** One chunk to start at `at` on the audio clock. */
 export interface PlayOp {
@@ -99,12 +106,17 @@ export class StreamScheduler {
     if (s === this.current) this.finishCurrent();
   }
 
-  /** Releases a current sentence whose `audio_end` did not come within `END_WAIT_MS` of its last chunk. */
+  /**
+   * Releases a current sentence whose `audio_end` did not come within `END_WAIT_MS` of its last chunk, and starts the
+   * next sentence once the audio scheduled ahead has played down below `MAX_AHEAD_S`.
+   */
   tick(): void {
     const s = this.current;
     if (s && !s.ended && this.hooks.nowMs() - s.lastAt >= END_WAIT_MS) {
       s.ended = true;
       this.finishCurrent();
+    } else if (s === null) {
+      this.advance();
     }
   }
 
@@ -160,11 +172,14 @@ export class StreamScheduler {
     this.advance();
   }
 
-  /** Makes the lowest waiting id current and schedules what it holds; repeats while that one has already ended. */
+  /**
+   * Makes the lowest waiting id current and schedules what it holds, unless too much audio is already scheduled
+   * ahead (then `tick` retries); repeats while that one has already ended.
+   */
   private advance(): void {
     while (this.current === null) {
       const next = this.waiting()[0];
-      if (!next) return;
+      if (!next || this.nextTime - this.hooks.audioNow() > MAX_AHEAD_S) return;
       this.current = next;
       const held = next.held;
       next.held = [];
