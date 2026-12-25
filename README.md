@@ -208,7 +208,9 @@ most 15% (never above your "Original volume"). Everything plays at normal speed;
 the speech itself faster. Streamed speech (`voiceStream: true`): sentences play in `id` order; each binary frame of the
 sentence playing is converted to floats and scheduled straight after the previous one (with a 0.12 s lead only when
 starting after silence), and frames of later sentences are held until their turn. A sentence ends with its
-`audio_end`, or 5 s after its last frame if that never comes. Beyond 3 sentences waiting the oldest waiting one is
+`audio_end`, or 5 s after its last frame if that never comes; the next one's turn comes once less than 2 s of audio is
+still scheduled ahead (it then follows without a gap), so speech made faster than real time waits and counts toward
+the backlog. Beyond 3 sentences waiting the oldest waiting one is
 discarded, and held audio is capped at 60 s (oldest sentence first). Whole clips (`voiceStream: false`) are decoded and
 played one at a time in `id` order, the oldest waiting dropped beyond 3. Stop, an error, a language change or an audio
 change stop everything scheduled and clear the queues.
