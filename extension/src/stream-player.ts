@@ -5,8 +5,13 @@ import { VoiceCounts, type DropReason, type VoiceStats } from './voice-stats.js'
 
 /** Lead before the first chunk after silence, so the audio does not start late and click. */
 export const LEAD_S = 0.12;
-/** A sentence whose `audio_end` never comes ends this long after its last chunk (or its start, with no chunk). */
+/** A sentence whose `audio_end` never comes ends this long after its last chunk (or its turn, if later). */
 export const END_WAIT_MS = 5_000;
+/**
+ * Before its first chunk a sentence waits longer: the relay may take up to 8 s for a first byte, or fall back to a
+ * whole clip, and always sends `audio_end` within its 20 s limit.
+ */
+export const FIRST_CHUNK_WAIT_MS = 25_000;
 /** Sentences waiting behind the one playing; one more and the oldest waiting is discarded. */
 export const MAX_WAITING = 3;
 /** Audio held for later sentences, in seconds, in total; beyond it the oldest held sentence is discarded. */
@@ -117,12 +122,14 @@ export class StreamScheduler {
   }
 
   /**
-   * Releases a current sentence whose `audio_end` did not come within `END_WAIT_MS` of its last chunk, and starts the
+   * Releases a current sentence whose `audio_end` did not come within `END_WAIT_MS` of its last chunk (within
+   * `FIRST_CHUNK_WAIT_MS` when it has none yet), and starts the
    * next sentence once the audio scheduled ahead has played down below `MAX_AHEAD_S`.
    */
   tick(): void {
     const s = this.current;
-    if (s && !s.ended && this.hooks.nowMs() - s.lastAt >= END_WAIT_MS) {
+    const wait = s?.firstChunkAt === undefined ? FIRST_CHUNK_WAIT_MS : END_WAIT_MS;
+    if (s && !s.ended && this.hooks.nowMs() - s.lastAt >= wait) {
       s.ended = true;
       this.counts.drop('late_end');
       if (!s.playing) this.hooks.onDiscard?.(s.id);

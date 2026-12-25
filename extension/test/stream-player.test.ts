@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   END_WAIT_MS,
+  FIRST_CHUNK_WAIT_MS,
   LEAD_S,
   MAX_AHEAD_S,
   MAX_HELD_S,
@@ -108,10 +109,13 @@ test('a missing audio_end is released 5 s after the last chunk', () => {
   assert.deepEqual(played.map((p) => p.id), [0, 0, 1]);
   s.chunk(0, chunk(10, 0)); // late chunk of the released sentence: ignored
   assert.equal(played.length, 3);
-  // a sentence with no chunk at all is released 5 s after its start
+  // a sentence with no chunk at all waits longer (the relay may be slow to its first byte), then is released
   s.end(1);
   s.start(2, RATE);
   clock.ms += END_WAIT_MS;
+  s.tick();
+  assert.equal(s.currentId(), 2, 'no chunk yet: still waiting after 5 s');
+  clock.ms += FIRST_CHUNK_WAIT_MS - END_WAIT_MS;
   s.tick();
   assert.equal(s.idle(), true);
 });
@@ -236,7 +240,7 @@ test('counts: received, started, finished, and every drop with its reason', () =
   s.end(0); // played to its end; 2 is next
   assert.equal(s.currentId(), 2);
   s.chunk(3, chunk(61_000, 3)); // over the 60 s held cap (held_cap)
-  clock.ms += END_WAIT_MS;
+  clock.ms += FIRST_CHUNK_WAIT_MS;
   s.tick(); // 2 never had a frame nor an audio_end (late_end); 4 is next
   assert.equal(s.currentId(), 4);
   s.chunk(4, chunk(100, 4));
@@ -349,4 +353,17 @@ test('the wait for a missing audio_end starts at the sentence\'s turn, not at it
   s.tick();
   assert.equal(s.currentId(), null);
   assert.equal(s.stats().reasons.late_end, 1);
+});
+
+test('a first sentence whose first frame takes 6 s (slow first byte or whole-clip fallback) still plays', () => {
+  const { s, played, clock } = setup();
+  s.start(0, RATE);
+  clock.ms += 6_000;
+  s.tick();
+  assert.equal(s.currentId(), 0);
+  s.chunk(0, chunk(100, 0));
+  s.end(0);
+  assert.deepEqual(played.map((p) => p.id), [0]);
+  assert.equal(s.stats().finished, 1);
+  assert.equal(s.stats().dropped, 0);
 });
