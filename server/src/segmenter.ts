@@ -5,30 +5,43 @@ const REPEAT_LIMIT = 25;
 const CARRY_LIMIT = 40;
 const MAX_TAIL = 240;
 const MIN_COMMA_PIECE = 60;
+const WORD = /[\p{L}\p{N}'’-]+/gu;
+const MAX_ALIGN_DISTANCE = 40;
+const SKIP_LEAD = /[\s,.;:?!।]/;
+
+interface Word {
+  text: string;
+  end: number;
+}
+
+function words(s: string): Word[] {
+  return [...s.matchAll(WORD)].map((m) => ({ text: m[0].toLowerCase(), end: m.index + m[0].length }));
+}
 
 /** Cuts a stream of cumulative transcripts into sentences ready to translate. Pure, no I/O. */
 export class Segmenter {
-  private readonly offsets = new Map<number, number>();
+  private readonly prefixes = new Map<number, string>();
   private lastEmitted = '';
   private carried = '';
 
   onPartial(utteranceIdx: number, text: string): string[] {
-    const offset = this.offsets.get(utteranceIdx) ?? 0;
-    if (offset > text.length) return [];
+    const offset = this.start(utteranceIdx, text);
     const tail = text.slice(offset);
     let end = -1;
     for (const m of tail.matchAll(BOUNDARY)) end = m.index + 1;
-    if (end < 0) return this.cutLongTail(utteranceIdx, offset, tail);
+    if (end < 0) return this.cutLongTail(utteranceIdx, text, offset, tail);
     const piece = this.withCarried(tail.slice(0, end).trim());
-    if (piece.length < MIN_PARTIAL_PIECE) return [];
-    this.offsets.set(utteranceIdx, offset + end);
+    if (piece.length < MIN_PARTIAL_PIECE) {
+      this.prefixes.set(utteranceIdx, text.slice(0, offset));
+      return [];
+    }
+    this.prefixes.set(utteranceIdx, text.slice(0, offset + end));
     return [this.emit(piece)];
   }
 
   onFinal(utteranceIdx: number, text: string): string[] {
-    const offset = this.offsets.get(utteranceIdx) ?? 0;
-    this.offsets.delete(utteranceIdx);
-    if (offset > text.length) return [];
+    const offset = this.start(utteranceIdx, text);
+    this.prefixes.delete(utteranceIdx);
     const rest = text.slice(offset).trim();
     if (rest === '') return [];
     if (rest.length < REPEAT_LIMIT && this.lastEmitted.endsWith(rest)) return [];
@@ -43,8 +56,11 @@ export class Segmenter {
   }
 
   // Bounds un-emitted text without a sentence boundary: cut at a comma, else at a word boundary.
-  private cutLongTail(utteranceIdx: number, offset: number, tail: string): string[] {
-    if (tail.length <= MAX_TAIL) return [];
+  private cutLongTail(utteranceIdx: number, text: string, offset: number, tail: string): string[] {
+    if (tail.length <= MAX_TAIL) {
+      this.prefixes.set(utteranceIdx, text.slice(0, offset));
+      return [];
+    }
     let cut = -1;
     for (const m of tail.slice(0, MAX_TAIL).matchAll(/,(?=\s)/g)) cut = m.index + 1;
     if (cut < MIN_COMMA_PIECE) {
@@ -53,7 +69,7 @@ export class Segmenter {
       if (cut <= 0) cut = MAX_TAIL;
     }
     const piece = tail.slice(0, cut).trim();
-    this.offsets.set(utteranceIdx, offset + cut);
+    this.prefixes.set(utteranceIdx, text.slice(0, offset + cut));
     return piece === '' ? [] : [this.emit(this.withCarried(piece))];
   }
 
@@ -63,6 +79,36 @@ export class Segmenter {
     this.carried = '';
     this.lastEmitted = out;
     return [out];
+  }
+
+  // Start of the un-emitted text in `text`, following the service's revisions of the emitted prefix.
+  private start(utteranceIdx: number, text: string): number {
+    const prefix = this.prefixes.get(utteranceIdx) ?? '';
+    let offset = this.locate(prefix, text);
+    // Nothing emitted yet: keep the text as the service wrote it (a leading "..." stays).
+    if (prefix === '') return offset;
+    while (offset < text.length && SKIP_LEAD.test(text.charAt(offset))) offset++;
+    return offset;
+  }
+
+  private locate(prefix: string, text: string): number {
+    if (text.startsWith(prefix)) return prefix.length;
+    const pw = words(prefix);
+    const tw = words(text);
+    for (const n of [4, 3, 2]) {
+      if (pw.length < n) continue;
+      const key = pw.slice(-n).map((w) => w.text);
+      let best = -1;
+      for (let i = 0; i + n <= tw.length; i++) {
+        if (!key.every((k, j) => tw[i + j]?.text === k)) continue;
+        const end = tw[i + n - 1]?.end ?? 0;
+        if (best < 0 || Math.abs(end - prefix.length) < Math.abs(best - prefix.length)) best = end;
+      }
+      if (best >= 0 && Math.abs(best - prefix.length) <= MAX_ALIGN_DISTANCE) return best;
+    }
+    let pos = Math.min(prefix.length, text.length);
+    while (pos < text.length && !/\s/.test(text.charAt(pos))) pos++;
+    return pos;
   }
 
   private withCarried(piece: string): string {

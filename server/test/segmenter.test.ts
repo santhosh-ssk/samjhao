@@ -52,11 +52,35 @@ test('carried fragment is prepended to the next emitted piece', () => {
   assert.deepEqual(s.flush(), []);
 });
 
-test('a rewritten utterance (offset beyond new length) emits nothing', () => {
+test('a revision that removes everything after the prefix emits nothing', () => {
   const s = new Segmenter();
   s.onPartial(0, 'This is a full sentence. And the');
   assert.deepEqual(s.onPartial(0, 'Short'), []);
   assert.deepEqual(s.onFinal(0, 'Short'), []);
+});
+
+test('a revised word and punctuation inside the prefix do not repeat or split words', () => {
+  const s = new Segmenter();
+  assert.deepEqual(s.onPartial(0, 'But something resolves these as representing the same idea. While at'), [
+    'But something resolves these as representing the same idea.',
+  ]);
+  assert.deepEqual(s.onFinal(0, 'But something resolves these as representing the same idea, while at the same time recognizing.'), [
+    'while at the same time recognizing.',
+  ]);
+});
+
+test('a revised last word of the prefix is not repeated', () => {
+  const s = new Segmenter();
+  assert.deepEqual(s.onPartial(0, 'Other images as their own distinct idea. But if'), ['Other images as their own distinct idea.']);
+  assert.deepEqual(s.onPartial(0, 'Other images as their own distinct ideas. But if I told you, hey, sit down. And'), [
+    'But if I told you, hey, sit down.',
+  ]);
+});
+
+test('a revision that inserts punctuation into the prefix is aligned by words', () => {
+  const s = new Segmenter();
+  assert.deepEqual(s.onPartial(0, 'First part of the sentence is here. Second'), ['First part of the sentence is here.']);
+  assert.deepEqual(s.onFinal(0, 'First part of the sentence, is here. Second part ends now.'), ['Second part ends now.']);
 });
 
 test('a 30-character final without an end mark is carried, then joined to the next sentence', () => {
