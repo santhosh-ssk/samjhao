@@ -20,7 +20,7 @@ if (!w[MARK]) {
 
 function main(): void {
   let video: HTMLVideoElement | null = null;
-  let session: Session = { state: 'idle', tabId: null, targetLang: 'hi-IN', code: null };
+  let session: Session = { state: 'idle', tabId: null, sourceLang: 'auto', targetLang: 'hi-IN', code: null };
   let thisTab = false;
   const subtitles = new SubtitleState({ now: () => performance.now() });
   let subtitleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -69,6 +69,7 @@ function main(): void {
     switch (e.type) {
       case 'ready':
         subtitles.reset();
+        overlay.setDetected(null);
         overlay.setRemaining(e.remainingSeconds);
         break;
       case 'usage':
@@ -76,9 +77,11 @@ function main(): void {
         break;
       case 'partial':
         subtitles.onPartial(e.text);
+        overlay.setDetected(e.lang);
         break;
       case 'final':
         subtitles.onFinal(e);
+        overlay.setDetected(e.source.lang);
         break;
       case 'error':
         break; // shown through the session state
@@ -92,6 +95,7 @@ function main(): void {
     overlay.setSession(s, mine);
     if (!mine || (s.state !== 'live' && s.state !== 'starting')) {
       subtitles.reset();
+      overlay.setDetected(null);
       render();
     }
   };

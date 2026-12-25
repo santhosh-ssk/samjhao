@@ -4,17 +4,22 @@ export type SubtitleSize = 'small' | 'medium' | 'large';
 
 export interface Settings {
   relayUrl: string;
+  /** Spoken language: `"auto"` or a code from `languages.ts`. */
+  sourceLang: string;
   targetLang: string;
   devUser: string;
   subtitleSize: SubtitleSize;
   originalVolume: number;
 }
 
+export const AUTO_LANG = 'auto';
+
 /** All settings live in `chrome.storage.local` under this one key. */
 export const SETTINGS_KEY = 'settings';
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = {
   relayUrl: 'ws://localhost:8787',
+  sourceLang: AUTO_LANG,
   targetLang: 'hi-IN',
   devUser: 'anonymous',
   subtitleSize: 'medium',
@@ -43,6 +48,7 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof raw !== 'object' || raw === null) return s;
   const r = raw as Record<string, unknown>;
   if (isRelayUrl(r.relayUrl)) s.relayUrl = r.relayUrl.replace(/\/+$/, '');
+  if (r.sourceLang === AUTO_LANG || isLanguage(r.sourceLang)) s.sourceLang = r.sourceLang;
   if (isLanguage(r.targetLang)) s.targetLang = r.targetLang;
   if (isDevUser(r.devUser)) s.devUser = r.devUser;
   if (r.subtitleSize === 'small' || r.subtitleSize === 'medium' || r.subtitleSize === 'large') {
@@ -57,6 +63,18 @@ export function mergeSettings(raw: unknown): Settings {
 /** `ws://host:port` -> `http://host:port` (and wss -> https), for the health check. */
 export function httpBase(relayUrl: string): string {
   return relayUrl.replace(/^ws(s?):/, 'http$1:').replace(/\/+$/, '');
+}
+
+export const SAME_LANGUAGE_HINT = 'Same language: subtitles will be a transcript.';
+
+/** True when a fixed spoken language equals the subtitle language. */
+export function sameLanguage(sourceLang: string, targetLang: string): boolean {
+  return sourceLang !== AUTO_LANG && sourceLang === targetLang;
+}
+
+/** The relay's live socket URL for a pair of languages. */
+export function buildRelayUrl(relayUrl: string, targetLang: string, sourceLang: string): string {
+  return `${relayUrl}/live?target=${encodeURIComponent(targetLang)}&source=${encodeURIComponent(sourceLang)}`;
 }
 
 export async function loadSettings(): Promise<Settings> {

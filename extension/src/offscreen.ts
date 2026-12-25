@@ -2,7 +2,7 @@
 // `chrome.runtime`, so everything else (storage, tabs) stays in the service worker.
 import { LOCAL_CODES, isMessageTo, parseRelayEvent, type RelayEvent, type ToBackground, type ToOffscreen } from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
-import { isRelayUrl, type Settings } from './settings.js';
+import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
 
 const RECONNECT_MS = 1_000;
 /**
@@ -54,8 +54,11 @@ function handle(msg: ToOffscreen): void {
       if (settings) settings.originalVolume = msg.volume;
       if (capture) capture.gain.gain.value = msg.volume;
       break;
-    case 'setTarget':
-      if (settings) settings.targetLang = msg.targetLang;
+    case 'setLanguages':
+      if (settings) {
+        settings.sourceLang = msg.sourceLang;
+        settings.targetLang = msg.targetLang;
+      }
       if (capture) {
         clearTimeout(reconnectTimer);
         closeRelay();
@@ -148,7 +151,7 @@ function connect(): void {
   if (!s || !capture) return;
   let ws: WebSocket;
   try {
-    ws = new WebSocket(`${s.relayUrl}/live?target=${encodeURIComponent(s.targetLang)}`);
+    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang));
   } catch {
     return fail(LOCAL_CODES.badRelayUrl);
   }

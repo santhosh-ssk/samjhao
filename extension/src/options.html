@@ -27,9 +27,14 @@
               <span id="userHelp" class="muted">Letters, digits, - and _, up to 40. Used until sign-in arrives.</span>
             </label>
             <label>
-              Subtitle language
-              <select id="targetLang"></select>
+              Spoken language
+              <select id="sourceLang" aria-label="Spoken language"></select>
             </label>
+            <label>
+              Subtitles in
+              <select id="targetLang" aria-label="Subtitles in" aria-describedby="sameHint"></select>
+            </label>
+            <p id="sameHint" class="muted" hidden>Same language: subtitles will be a transcript.</p>
             <fieldset>
               <legend>Subtitle size</legend>
               <label><input type="radio" name="subtitleSize" value="small" /> Small</label>

@@ -1,27 +1,47 @@
 import { LANGUAGES, languageLabel } from './languages.js';
-import { httpBase, isDevUser, isRelayUrl, loadSettings, saveSettings, type Settings, type SubtitleSize } from './settings.js';
+import {
+  AUTO_LANG,
+  httpBase,
+  isDevUser,
+  isRelayUrl,
+  loadSettings,
+  sameLanguage,
+  saveSettings,
+  type Settings,
+  type SubtitleSize,
+} from './settings.js';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 const relayUrl = $<HTMLInputElement>('relayUrl');
 const devUser = $<HTMLInputElement>('devUser');
+const sourceLang = $<HTMLSelectElement>('sourceLang');
 const targetLang = $<HTMLSelectElement>('targetLang');
+const sameHint = $<HTMLParagraphElement>('sameHint');
 const saved = $<HTMLParagraphElement>('saved');
 const testBtn = $<HTMLButtonElement>('test');
 const testResult = $<HTMLSpanElement>('testResult');
 const sizes = [...document.querySelectorAll<HTMLInputElement>('input[name="subtitleSize"]')];
 
-for (const l of LANGUAGES) {
+function addOption(select: HTMLSelectElement, value: string, text: string): void {
   const o = document.createElement('option');
-  o.value = l.code;
-  o.textContent = languageLabel(l);
-  targetLang.append(o);
+  o.value = value;
+  o.textContent = text;
+  select.append(o);
+}
+
+addOption(sourceLang, AUTO_LANG, 'Auto-detect');
+for (const l of LANGUAGES) {
+  addOption(sourceLang, l.code, languageLabel(l));
+  addOption(targetLang, l.code, languageLabel(l));
 }
 
 function show(s: Settings): void {
   relayUrl.value = s.relayUrl;
   devUser.value = s.devUser;
+  sourceLang.value = s.sourceLang;
   targetLang.value = s.targetLang;
+  sameHint.hidden = !sameLanguage(s.sourceLang, s.targetLang);
   for (const r of sizes) r.checked = r.value === s.subtitleSize;
 }
 
@@ -45,6 +65,7 @@ function textField(input: HTMLInputElement, valid: (v: string) => boolean, key: 
 
 textField(relayUrl, isRelayUrl, 'relayUrl');
 textField(devUser, isDevUser, 'devUser');
+sourceLang.addEventListener('change', () => void save({ sourceLang: sourceLang.value }));
 targetLang.addEventListener('change', () => void save({ targetLang: targetLang.value }));
 for (const r of sizes) r.addEventListener('change', () => r.checked && void save({ subtitleSize: r.value as SubtitleSize }));
 

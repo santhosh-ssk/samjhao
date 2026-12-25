@@ -1,9 +1,9 @@
 // In-page UI, drawn inside one closed shadow root on a fixed, click-through host. All text from the relay is set
 // with textContent.
-import { LANGUAGES, languageLabel, languageName } from './languages.js';
+import { LANGUAGES, languageLabel } from './languages.js';
 import type { Session } from './messages.js';
-import type { Settings, SubtitleSize } from './settings.js';
-import { errorMessage, type SubtitleView } from './subtitles.js';
+import { AUTO_LANG, SAME_LANGUAGE_HINT, sameLanguage, type Settings, type SubtitleSize } from './settings.js';
+import { errorMessage, liveStatus, type SubtitleView } from './subtitles.js';
 import { UI_CSS } from './ui.css.js';
 
 export interface Rect {
@@ -48,7 +48,9 @@ export class Overlay {
   private readonly dot: HTMLSpanElement;
   private readonly popover: HTMLDivElement;
   private readonly startBtn: HTMLButtonElement;
+  private readonly sourceSelect: HTMLSelectElement;
   private readonly langSelect: HTMLSelectElement;
+  private readonly sameHint: HTMLParagraphElement;
   private readonly sizeBtns = new Map<SubtitleSize, HTMLButtonElement>();
   private readonly volume: HTMLInputElement;
   private readonly volumeOut: HTMLOutputElement;
@@ -63,6 +65,7 @@ export class Overlay {
   private readonly sketch: HTMLDivElement;
   private readonly sketchClose: HTMLButtonElement;
 
+  private detected: string | null = null;
   private session: Session | null = null;
   private thisTab = false;
   private settings: Settings | null = null;
@@ -114,10 +117,19 @@ export class Overlay {
     const title = el('p', { class: 'title' }, 'Samjhao');
     this.startBtn = el('button', { class: 'btn primary', type: 'button' }, 'Start');
 
+    const sourceField = el('label', { class: 'field' });
+    this.sourceSelect = el('select', { 'aria-label': 'Spoken language' });
+    this.sourceSelect.append(el('option', { value: AUTO_LANG }, 'Auto-detect'));
+    for (const l of LANGUAGES) this.sourceSelect.append(el('option', { value: l.code }, languageLabel(l)));
+    sourceField.append(el('span', { class: 'label' }, 'Spoken language'), this.sourceSelect);
+
     const langField = el('label', { class: 'field' });
-    this.langSelect = el('select', { 'aria-label': 'Subtitle language' });
+    this.langSelect = el('select', { 'aria-label': 'Subtitles in' });
     for (const l of LANGUAGES) this.langSelect.append(el('option', { value: l.code }, languageLabel(l)));
-    langField.append(el('span', { class: 'label' }, 'Subtitle language'), this.langSelect);
+    langField.append(el('span', { class: 'label' }, 'Subtitles in'), this.langSelect);
+
+    this.sameHint = el('p', { class: 'remaining' }, SAME_LANGUAGE_HINT);
+    this.sameHint.hidden = true;
 
     const sizeField = el('div', { class: 'field' });
     const sizeRow = el('div', { class: 'row', role: 'group', 'aria-label': 'Subtitle size' });
@@ -146,7 +158,7 @@ export class Overlay {
     this.status = el('p', { class: 'status', role: 'status' });
     this.remaining = el('p', { class: 'remaining' });
     this.remaining.hidden = true;
-    this.popover.append(title, this.startBtn, langField, sizeField, volField, extras, this.status, this.remaining);
+    this.popover.append(title, this.startBtn, sourceField, langField, this.sameHint, sizeField, volField, extras, this.status, this.remaining);
 
     // launcher
     this.launcher = el('button', {
@@ -164,6 +176,7 @@ export class Overlay {
 
     // events
     this.startBtn.addEventListener('click', () => (this.isRunningHere() ? this.handlers.stop() : this.handlers.start()));
+    this.sourceSelect.addEventListener('change', () => this.handlers.saveSettings({ sourceLang: this.sourceSelect.value }));
     this.langSelect.addEventListener('change', () => this.handlers.saveSettings({ targetLang: this.langSelect.value }));
     this.volume.addEventListener('input', () => {
       const v = Number(this.volume.value) / 100;
@@ -200,7 +213,9 @@ export class Overlay {
 
   setSettings(s: Settings): void {
     this.settings = s;
+    this.sourceSelect.value = s.sourceLang;
     this.langSelect.value = s.targetLang;
+    this.sameHint.hidden = !sameLanguage(s.sourceLang, s.targetLang);
     for (const [size, b] of this.sizeBtns) b.setAttribute('aria-pressed', String(size === s.subtitleSize));
     const pct = String(Math.round(s.originalVolume * 100));
     // do not move the slider under the user's pointer while it is being dragged
@@ -208,6 +223,14 @@ export class Overlay {
     this.volumeOut.textContent = `${pct}%`;
     this.status.textContent = this.statusText();
     this.placeSubtitles();
+  }
+
+  /** The language the relay reports for the latest speech; null clears it. */
+  setDetected(lang: string | null): void {
+    if (lang === this.detected) return;
+    this.detected = lang;
+    this.status.textContent = this.statusText();
+    this.launcher.setAttribute('aria-label', `Samjhao subtitles: ${this.statusText()}`);
   }
 
   setRemaining(seconds: number | null): void {
@@ -258,7 +281,7 @@ export class Overlay {
       case 'starting':
         return 'Starting…';
       case 'live':
-        return `Live · ${languageName(s.targetLang)}`;
+        return liveStatus(s.sourceLang, s.targetLang, this.detected);
       case 'error':
         return errorMessage(s.code);
     }
@@ -419,7 +442,7 @@ export class Overlay {
    */
   private onKey(e: KeyboardEvent): void {
     const focused = this.root().activeElement;
-    const typeAhead = e.key.length === 1 && (focused === this.langSelect || focused === this.volume);
+    const typeAhead = e.key.length === 1 && (focused === this.sourceSelect || focused === this.langSelect || focused === this.volume);
     const handled =
       e.currentTarget === this.launcher && this.popover.hidden
         ? e.key === 'Enter' || e.key === ' '

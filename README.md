@@ -122,15 +122,16 @@ Build and load:
 3. Start the relay (see [Run the relay locally](#run-the-relay-locally); `AUTH_DISABLED=1` is needed until sign-in).
 4. Open a page with a video, click the **Samjhao icon** in the toolbar (or press **Alt+Shift+S**). The icon's badge
    shows `ON` while live; click it again to stop. The round launcher over the video opens a small panel with
-   Start/Stop, subtitle language, subtitle size, "Original volume", status and remaining free minutes.
+   Start/Stop, spoken language, subtitle language, subtitle size, "Original volume", status and remaining free minutes.
 
 Chrome lets an extension capture a tab only after it was invoked on that tab, so the first start on a tab must come
 from the toolbar icon or the shortcut; after that the panel's Start button also works.
 
 Settings (`chrome.storage.local`, also on the extension's Options page): relay URL (default `ws://localhost:8787`,
-with a "Test connection" button that calls `/healthz`), dev user name (sent as `devUser`), subtitle language (default
-Hindi), subtitle size. Changing the language while live reconnects to the relay with the new target and keeps the
-capture. The tab stays audible while captured; "Original volume" sets its level (this is what voice dubbing will use).
+with a "Test connection" button that calls `/healthz`), dev user name (sent as `devUser`), two language controls, "Spoken
+language" (default Auto-detect, sent as `source`) and "Subtitles in" (default Hindi, sent as `target`), and subtitle
+size. Changing either language while live reconnects to the relay and keeps the capture. The tab stays audible
+while captured; "Original volume" sets its level (this is what voice dubbing will use).
 
 Parts: the service worker (`background.ts`) starts and stops sessions and keeps their state in
 `chrome.storage.session`; the offscreen document (`offscreen.ts`, `pcm-worklet.ts`) owns the tab audio and the

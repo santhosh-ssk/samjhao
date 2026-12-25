@@ -1,4 +1,6 @@
+import { languageName } from './languages.js';
 import type { RelayFinal } from './messages.js';
+import { AUTO_LANG } from './settings.js';
 
 export interface SubtitleView {
   /** Main line: the translation, or the source text when there is none. */
@@ -148,12 +150,20 @@ const MESSAGES: Record<string, string> = {
   auth_unavailable: 'Sign-in is not available on this relay yet',
   stt_unavailable: 'Speech service not available right now — try again later',
   bad_target: 'The relay does not support this language',
+  bad_source: "That spoken language isn't supported. Try Auto-detect.",
   not_invoked: 'Click the Samjhao icon in the toolbar (or press Alt+Shift+S) to start on this tab.',
   capture_failed: "Could not capture this tab's audio",
   relay_unreachable: 'Relay not reachable — is it running?',
   relay_closed: 'Lost the connection to the relay',
   bad_relay_url: 'The relay URL in Settings is not valid',
 };
+
+/** The status line while live: "Live · English (detected) → Tamil". */
+export function liveStatus(sourceLang: string, targetLang: string, detected: string | null): string {
+  const to = languageName(targetLang);
+  if (sourceLang !== AUTO_LANG) return `Live · ${languageName(sourceLang)} → ${to}`;
+  return detected ? `Live · ${languageName(detected)} (detected) → ${to}` : `Live · Auto-detect → ${to}`;
+}
 
 /** Plain message for a relay or extension error code. */
 export function errorMessage(code: string | null | undefined): string {

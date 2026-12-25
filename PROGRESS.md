@@ -35,6 +35,9 @@ Added:
 - Extension tests: resampler, subtitle state (order, expiry, injected clock), error messages, settings, language
   list against the relay's, built manifest references.
 
+- Separate "Spoken language" (default Auto-detect, `source`) and "Subtitles in" (`target`) controls in the popover
+  and Options page; the live status shows the detected language; error `bad_source` has a plain message.
+
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down).
 - Sign-in (replaces `AUTH_DISABLED` development users).

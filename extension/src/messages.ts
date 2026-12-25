@@ -88,6 +88,7 @@ export type SessionState = 'idle' | 'starting' | 'live' | 'error';
 export interface Session {
   state: SessionState;
   tabId: number | null;
+  sourceLang: string;
   targetLang: string;
   /** Error code (relay code or one of the extension's own) when `state` is `error`. */
   code: string | null;
@@ -125,7 +126,7 @@ export type ToOffscreen =
   | { to: 'offscreen'; type: 'start'; streamId: string; tabId: number; settings: Settings }
   | { to: 'offscreen'; type: 'stop' }
   | { to: 'offscreen'; type: 'setVolume'; volume: number }
-  | { to: 'offscreen'; type: 'setTarget'; targetLang: string };
+  | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string };
 
 // ---- service worker -> content script ----
 

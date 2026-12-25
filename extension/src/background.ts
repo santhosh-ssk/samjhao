@@ -19,7 +19,14 @@ interface Stored extends Session {
   origin: string | null;
 }
 
-const IDLE: Stored = { state: 'idle', tabId: null, targetLang: DEFAULT_SETTINGS.targetLang, code: null, origin: null };
+const IDLE: Stored = {
+  state: 'idle',
+  tabId: null,
+  sourceLang: DEFAULT_SETTINGS.sourceLang,
+  targetLang: DEFAULT_SETTINGS.targetLang,
+  code: null,
+  origin: null,
+};
 
 let cached: Stored | null = null;
 let chain: Promise<unknown> = Promise.resolve();
@@ -34,7 +41,7 @@ function serial<T>(fn: () => Promise<T>): Promise<T> {
 const isActive = (s: Session): boolean => s.state === 'starting' || s.state === 'live';
 
 function publicSession(s: Stored): Session {
-  return { state: s.state, tabId: s.tabId, targetLang: s.targetLang, code: s.code };
+  return { state: s.state, tabId: s.tabId, sourceLang: s.sourceLang, targetLang: s.targetLang, code: s.code };
 }
 
 async function getSession(): Promise<Stored> {
@@ -112,13 +119,26 @@ async function startSession(tabId: number, origin: string | null): Promise<void>
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
   } catch {
     if (current.tabId === tabId || !isActive(current)) {
-      await setSession({ state: 'error', tabId, targetLang: settings.targetLang, code: LOCAL_CODES.notInvoked, origin });
+      await setSession({
+        state: 'error',
+        tabId,
+        sourceLang: settings.sourceLang,
+        targetLang: settings.targetLang,
+        code: LOCAL_CODES.notInvoked,
+        origin,
+      });
       await closeOffscreen();
     } else {
       sendToTab(tabId, {
         to: 'content',
         type: 'session',
-        session: { state: 'error', tabId, targetLang: settings.targetLang, code: LOCAL_CODES.notInvoked },
+        session: {
+          state: 'error',
+          tabId,
+          sourceLang: settings.sourceLang,
+          targetLang: settings.targetLang,
+          code: LOCAL_CODES.notInvoked,
+        },
       });
     }
     return;
@@ -126,7 +146,14 @@ async function startSession(tabId: number, origin: string | null): Promise<void>
   if (current.tabId !== null && current.tabId !== tabId) {
     sendToTab(current.tabId, { to: 'content', type: 'session', session: { ...publicSession(IDLE), tabId: current.tabId } });
   }
-  void setSession({ state: 'starting', tabId, targetLang: settings.targetLang, code: null, origin });
+  void setSession({
+    state: 'starting',
+    tabId,
+    sourceLang: settings.sourceLang,
+    targetLang: settings.targetLang,
+    code: null,
+    origin,
+  });
   try {
     await ensureOffscreen();
     await sendToOffscreen({ to: 'offscreen', type: 'start', streamId, tabId, settings });
@@ -267,17 +294,23 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const after = mergeSettings(changes[SETTINGS_KEY].newValue);
   void serial(async () => {
     const s = await getSession();
+    const langsChanged = after.sourceLang !== s.sourceLang || after.targetLang !== s.targetLang;
     if (!isActive(s)) {
-      if (s.targetLang !== after.targetLang) await setSession({ targetLang: after.targetLang });
+      if (langsChanged) await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang });
       return;
     }
     if (after.originalVolume !== before.originalVolume) {
       await sendToOffscreen({ to: 'offscreen', type: 'setVolume', volume: after.originalVolume }).catch(() => undefined);
     }
-    if (after.targetLang !== s.targetLang) {
-      // keeps the capture; only the relay connection restarts with the new target
-      await setSession({ targetLang: after.targetLang });
-      await sendToOffscreen({ to: 'offscreen', type: 'setTarget', targetLang: after.targetLang }).catch(() => undefined);
+    if (langsChanged) {
+      // keeps the capture; only the relay connection restarts with the new languages
+      await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang });
+      await sendToOffscreen({
+        to: 'offscreen',
+        type: 'setLanguages',
+        sourceLang: after.sourceLang,
+        targetLang: after.targetLang,
+      }).catch(() => undefined);
     }
   });
 });

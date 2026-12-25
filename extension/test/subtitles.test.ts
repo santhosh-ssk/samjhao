@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { RelayFinal } from '../src/messages.js';
-import { SubtitleState, errorMessage } from '../src/subtitles.js';
+import { SubtitleState, errorMessage, liveStatus } from '../src/subtitles.js';
 
 function clock(): { now: () => number; advance: (ms: number) => void } {
   let t = 1_000;
@@ -142,4 +142,15 @@ test('error codes map to plain messages', () => {
   assert.equal(errorMessage('weird_code'), 'Something went wrong (weird_code)');
   assert.equal(errorMessage('toString'), 'Something went wrong (toString)');
   assert.equal(errorMessage(null), 'Something went wrong (unknown)');
+});
+
+test('bad_source has its own message', () => {
+  assert.equal(errorMessage('bad_source'), "That spoken language isn't supported. Try Auto-detect.");
+});
+
+test('live status line: auto detected, auto pending, fixed source, unknown code', () => {
+  assert.equal(liveStatus('auto', 'ta-IN', 'en-IN'), 'Live · English (detected) → Tamil');
+  assert.equal(liveStatus('auto', 'ta-IN', null), 'Live · Auto-detect → Tamil');
+  assert.equal(liveStatus('hi-IN', 'ta-IN', 'en-IN'), 'Live · Hindi → Tamil');
+  assert.equal(liveStatus('auto', 'ta-IN', 'xx-YY'), 'Live · xx-YY (detected) → Tamil');
 });
