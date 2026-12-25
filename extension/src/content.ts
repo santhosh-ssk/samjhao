@@ -1,14 +1,18 @@
-// Content script: finds the main video, places the overlay over it and renders what the service worker relays.
-// It sends nothing about the page anywhere.
-import { isMessageTo, type RelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
-import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings, type Settings } from './settings.js';
+// Content script: finds the main video, draws the round "स" button and the subtitles over it, and renders what the
+// service worker relays. It sends nothing about the page anywhere, writes no settings, and sends only `getState`
+// and `openSidePanel`: everything else is controlled from the side view.
+import { fabVisible, type Rect } from './fab.js';
+import { IDLE_SESSION, isMessageTo, type RelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
+import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
 import { SubtitleState } from './subtitles.js';
-import { HOST_ATTR, Overlay, type Rect } from './ui.js';
+import { HOST_ATTR, Overlay } from './ui.js';
 
 const MIN_W = 200;
 const MIN_H = 120;
 const RESCAN_MS = 2_000;
-const VOLUME_SAVE_MS = 100;
+/** Media events (they do not bubble, so they are caught on the way down) that tell a page without a video that one has
+ * appeared. */
+const MEDIA_EVENTS = ['loadstart', 'loadedmetadata', 'play', 'resize'] as const;
 
 // One overlay per page: a second injection, or a new instance after the extension was reloaded, first tears down
 // the earlier one (when it is still reachable) and removes any host element it left behind.
@@ -36,7 +40,7 @@ function extensionAlive(): boolean {
 
 function main(): () => void {
   let video: HTMLVideoElement | null = null;
-  let session: Session = { state: 'idle', tabId: null, sourceLang: 'auto', targetLang: 'hi-IN', code: null };
+  let session: Session = { ...IDLE_SESSION };
   let thisTab = false;
   const subtitles = new SubtitleState({ now: () => performance.now() });
   let subtitleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -60,41 +64,19 @@ function main(): () => void {
     }
   };
 
-  const send = (msg: ToBackground): void => {
-    void guard(() => chrome.runtime.sendMessage(msg));
-  };
-
-  let pendingPatch: Partial<Settings> = {};
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  const flushSettings = (): void => {
-    saveTimer = undefined;
-    const patch = pendingPatch;
-    pendingPatch = {};
-    void guard(() => saveSettings(patch));
-  };
-
   const overlay = new Overlay({
-    start: () => send({ to: 'background', type: 'start' }),
-    stop: () => send({ to: 'background', type: 'stop' }),
-    openSidePanel: () => send({ to: 'background', type: 'openSidePanel' }),
-    pauseVideo: () => video?.pause(),
-    saveSettings: (patch) => {
-      pendingPatch = { ...pendingPatch, ...patch };
-      // the volume slider fires on every step; everything else is saved at once
-      if (Object.keys(patch).every((k) => k === 'originalVolume')) {
-        saveTimer ??= setTimeout(flushSettings, VOLUME_SAVE_MS);
-      } else {
-        clearTimeout(saveTimer);
-        flushSettings();
-      }
-    },
+    // the service worker opens the side view at once, while the click still counts as a user action
+    openSidePanel: () => void guard(() => chrome.runtime.sendMessage({ to: 'background', type: 'openSidePanel' } satisfies ToBackground)),
   });
-  document.documentElement.append(overlay.host);
+
+  /** This tab's session state, or null when the session is elsewhere. */
+  const stateHere = (): Session['state'] | null => (thisTab ? session.state : null);
 
   // ---- subtitles ----
 
   const render = (): void => {
     clearTimeout(subtitleTimer);
+    subtitleTimer = undefined;
     overlay.setSubtitles(subtitles.view());
     const at = subtitles.nextChangeAt();
     if (at !== null) subtitleTimer = setTimeout(render, Math.max(0, at - performance.now()) + 10);
@@ -104,22 +86,16 @@ function main(): () => void {
     switch (e.type) {
       case 'ready':
         subtitles.reset();
-        overlay.setDetected(null);
-        overlay.setRemaining(e.remainingSeconds);
-        break;
-      case 'usage':
-        overlay.setRemaining(e.remainingSeconds);
         break;
       case 'partial':
         subtitles.onPartial(e.text);
-        overlay.setDetected(e.lang);
         break;
       case 'final':
         subtitles.onFinal(e);
-        overlay.setDetected(e.source.lang);
         break;
+      case 'usage':
       case 'error':
-        break; // shown through the session state
+        return; // shown in the side view
     }
     render();
   };
@@ -127,21 +103,30 @@ function main(): () => void {
   const onSession = (s: Session, mine: boolean): void => {
     session = s;
     thisTab = mine;
-    overlay.setSession(s, mine);
+    overlay.setSession(stateHere());
     if (!mine || (s.state !== 'live' && s.state !== 'starting')) {
       subtitles.reset();
-      overlay.setDetected(null);
       render();
     }
+    update();
   };
 
-  const onMessage = (msg: unknown): void => {
-    if (!isMessageTo(msg, 'content')) return;
-    if (msg.type === 'session') onSession(msg.session, true);
+  const onMessage = (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r: unknown) => void): void => {
+    if (sender.id !== chrome.runtime.id || !isMessageTo(msg, 'content')) return;
+    if (msg.type === 'ping') sendResponse({ ok: true });
+    else if (msg.type === 'session') onSession(msg.session, true);
     else if (thisTab) onRelay(msg.event);
   };
 
-  // ---- settings ----
+  const askState = (): void => {
+    void guard(() => chrome.runtime.sendMessage({ to: 'background', type: 'getState' } satisfies ToBackground)).then(
+      (reply: StateReply | null | undefined) => {
+        if (reply && !stopped) onSession(reply.session, reply.thisTab);
+      },
+    );
+  };
+
+  // ---- settings (read only: the subtitle size) ----
 
   const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
     if (area === 'local' && changes[SETTINGS_KEY]) overlay.setSettings(mergeSettings(changes[SETTINGS_KEY].newValue));
@@ -158,46 +143,86 @@ function main(): () => void {
       update();
     });
   };
+  const onLayoutEvent = (e: Event): void => {
+    if (e.isTrusted) schedule();
+  };
+  const onMedia = (e: Event): void => {
+    if (e.isTrusted && e.target instanceof HTMLVideoElement) schedule();
+  };
+
+  // Scroll and resize listeners and the slow rescan run only while the page has a <video> or the button is shown;
+  // a page without either is left alone until a media event says a video has appeared.
+  let rescan: ReturnType<typeof setInterval> | undefined;
+  let watching = false;
+  const watch = (on: boolean): void => {
+    if (on === watching) return;
+    watching = on;
+    if (on) {
+      window.addEventListener('scroll', onLayoutEvent, { capture: true, passive: true });
+      window.addEventListener('resize', onLayoutEvent, { passive: true });
+      // new or replaced videos (single-page sites) are picked up here, never per frame; it also notices when the
+      // extension was reloaded, so a stale UI does not stay on the page
+      rescan = setInterval(() => {
+        if (!extensionAlive()) teardown();
+        else if (!document.hidden) update();
+      }, RESCAN_MS);
+    } else {
+      window.removeEventListener('scroll', onLayoutEvent, { capture: true });
+      window.removeEventListener('resize', onLayoutEvent);
+      clearInterval(rescan);
+      rescan = undefined;
+    }
+  };
 
   const update = (): void => {
     if (stopped) return;
+    if (!extensionAlive()) return teardown();
     const next = pickVideo();
     if (next !== video) {
       if (video) resizeObserver.unobserve(video);
       video = next;
       if (video) resizeObserver.observe(video);
     }
-    if (video) overlay.layout(visibleRect(video), true);
-    else overlay.layout({ left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }, false);
+    const visible = fabVisible(video !== null, stateHere());
+    if (visible) {
+      // A fullscreen element hides everything outside it, so the host moves inside it and back.
+      const fs = document.fullscreenElement;
+      const parent = fs && !(fs instanceof HTMLVideoElement) ? fs : document.documentElement;
+      if (overlay.host.parentNode !== parent) parent.append(overlay.host);
+      overlay.layout(video ? visibleRect(video) : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
+    } else {
+      overlay.host.remove();
+    }
+    watch(visible || document.getElementsByTagName('video').length > 0);
   };
 
-  // A fullscreen element hides everything outside it, so the host moves inside it and back.
-  const onFullscreen = (): void => {
-    const fs = document.fullscreenElement;
-    const parent = fs && !(fs instanceof HTMLVideoElement) ? fs : document.documentElement;
-    if (overlay.host.parentNode !== parent) parent.append(overlay.host);
-    update();
+  const onFullscreen = (e: Event): void => {
+    if (e.isTrusted) update();
   };
 
-  // New or replaced videos (single-page sites) are picked up by a slow rescan, never per frame. The rescan also
-  // notices when the extension was reloaded, so a stale UI does not stay on the page.
-  const rescan = setInterval(() => {
-    if (!extensionAlive()) teardown();
-    else if (!document.hidden) update();
-  }, RESCAN_MS);
+  // A page restored from the back/forward cache asks again: the session may have ended or moved meanwhile.
+  const onPageShow = (e: PageTransitionEvent): void => {
+    if (e.isTrusted && e.persisted) askState();
+  };
+  // only the browser's own event counts: one the page made up would otherwise use up the listener
+  const onPrerenderDone = (e: Event): void => {
+    if (!e.isTrusted) return;
+    document.removeEventListener('prerenderingchange', onPrerenderDone);
+    askState();
+  };
 
   /** Removes the UI and stops every listener, observer and timer of this instance. */
   function teardown(): void {
     if (stopped) return;
     stopped = true;
-    clearInterval(rescan);
+    watch(false);
     clearTimeout(subtitleTimer);
-    clearTimeout(saveTimer);
     if (frame) cancelAnimationFrame(frame);
     resizeObserver.disconnect();
-    window.removeEventListener('scroll', schedule, { capture: true });
-    window.removeEventListener('resize', schedule);
     document.removeEventListener('fullscreenchange', onFullscreen);
+    window.removeEventListener('pageshow', onPageShow);
+    document.removeEventListener('prerenderingchange', onPrerenderDone);
+    for (const type of MEDIA_EVENTS) document.removeEventListener(type, onMedia, { capture: true });
     try {
       chrome.runtime.onMessage.removeListener(onMessage);
       chrome.storage.onChanged.removeListener(onStorage);
@@ -208,20 +233,20 @@ function main(): () => void {
     if (w[MARK] === teardown) delete w[MARK];
   }
 
-  window.addEventListener('scroll', schedule, { capture: true, passive: true });
-  window.addEventListener('resize', schedule, { passive: true });
   document.addEventListener('fullscreenchange', onFullscreen);
+  window.addEventListener('pageshow', onPageShow);
+  for (const type of MEDIA_EVENTS) document.addEventListener(type, onMedia, { capture: true, passive: true });
 
-  overlay.setSession(session, thisTab);
   void guard(async () => {
     chrome.runtime.onMessage.addListener(onMessage);
     chrome.storage.onChanged.addListener(onStorage);
   });
-  void guard(() => chrome.runtime.sendMessage({ to: 'background', type: 'getState' } satisfies ToBackground)).then(
-    (reply: StateReply | null | undefined) => {
-      if (reply && !stopped) onSession(reply.session, reply.thisTab);
-    },
-  );
+  // The service worker does not answer a prerendered page; it asks once the page is shown.
+  if ((document as Document & { prerendering?: boolean }).prerendering) {
+    document.addEventListener('prerenderingchange', onPrerenderDone);
+  } else {
+    askState();
+  }
   void guard(() => loadSettings()).then((s) => {
     if (s && !stopped) overlay.setSettings(s);
   });

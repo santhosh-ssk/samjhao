@@ -120,36 +120,59 @@ Build and load:
 2. In Chrome 116 or later open `chrome://extensions`, turn on Developer mode, **Load unpacked** and pick
    `extension/dist`. After a rebuild press the reload button on the extension's card.
 3. Start the relay (see [Run the relay locally](#run-the-relay-locally); `AUTH_DISABLED=1` is needed until sign-in).
-4. Open a page with a video, click the **Samjhao icon** in the toolbar (or press **Alt+Shift+S**). The icon's badge
-   shows `ON` while live; click it again to stop. A slim bar across the top edge of the video holds every
-   control in one row: the "स" chip (collapse/expand, with the state dot), Start/Stop, spoken language → subtitle
-   language, subtitle size, "Original volume", Sketch, Side view, and the status with remaining free minutes. The
-   chip collapses the bar to itself (Escape in the bar does too; remembered as `barCollapsed`); while live the bar
-   fades after 3 s without pointer movement. Narrow videos get two rows, and below 420 px no size or volume controls.
+4. Open a page with a video, click the **Samjhao icon** in the toolbar (or press **Alt+Shift+S**). This starts
+   subtitles and opens Chrome's side panel (the **side view**) for the tab. The icon's badge shows `ON` while live;
+   click it again to stop.
+
+On the video there are only the subtitles and a small round **"स" button** with a state dot (grey off, amber
+starting, green live, red error). It is drawn when the page has a suitable video (the largest visible `<video>`, at
+least 200×120) or while a session on this tab is starting, live or in error; otherwise nothing is drawn. It sits 12 px
+in from the video's top-right corner (the viewport's when there is no video), can be dragged anywhere within the
+video (kept until the page is left; a drag is not a click), fades to 40% after 3 s without pointer movement over the
+video while live, and follows the page into fullscreen. Clicking it opens the side view; it does nothing else.
+
+The **side view** (`sidepanel.html`) holds every control. At the top: Start/Stop and the status line ("Live · English
+(detected) → Tamil", remaining free minutes, error messages). Start/Stop acts on the active tab of the side view's
+window; a session on another tab is shown as "Live on another tab", with Stop. Below are five tabs: **Settings**
+(selected first), **Sketch**, **Transcript**, **Explain** and **Quiz**. Settings holds "Spoken language" (Auto-detect
+first, sent as `source`), "Subtitles in" (default Hindi, sent as `target`), subtitle size, "Original volume" and a link
+to the Options page. Changes are saved at once and apply to a live session at once: a language change reconnects to
+the relay and keeps the capture. The other four tabs are placeholders ("Coming soon").
 
 Chrome lets an extension capture a tab only after it was invoked on that tab, so the first start on a tab must come
-from the toolbar icon or the shortcut; after that the bar's Start button also works.
+from the toolbar icon or the shortcut ("Click the Samjhao icon in the toolbar (or press Alt+Shift+S) on the video's tab
+to start." otherwise); after that the side view's Start also works. A tab that was already open when the extension was
+installed or reloaded has no content script yet: a start injects it (`scripting`, allowed by `activeTab` after the
+click), and where scripts cannot run (`chrome://` pages, the Web Store) the session does not start: "Samjhao can't run
+on this page."
 
-Settings (`chrome.storage.local`, also on the extension's Options page): relay URL (default `ws://localhost:8787`,
-with a "Test connection" button that calls `/healthz`), dev user name (sent as `devUser`), two language controls, "Spoken
-language" (default Auto-detect, sent as `source`) and "Subtitles in" (default Hindi, sent as `target`), and subtitle
-size. Changing either language while live reconnects to the relay and keeps the capture. The tab stays audible
-while captured; "Original volume" sets its level (this is what voice dubbing will use).
+Options page (`chrome.storage.local`, like all settings): relay URL (default `ws://localhost:8787`; `wss://`, or
+`ws://` only for `localhost`, `127.0.0.1` or `[::1]`, so tab audio never crosses a network unencrypted; a "Test
+connection" button calls `/healthz`), dev user name (sent as `devUser`), and the language and size settings again. The
+tab stays audible while captured; "Original volume" sets its level (this is what voice dubbing will use).
 
 Parts: the service worker (`background.ts`) starts and stops sessions and keeps their state in
 `chrome.storage.session`; the offscreen document (`offscreen.ts`, `pcm-worklet.ts`) owns the tab audio and the
-WebSocket, resampling to 16 kHz mono and sending 3,200-byte frames after `ready` (never more than 2 s held); the
-content script (`content.ts`, `ui.ts`, `bar.ts`) draws the bar and subtitles inside one closed shadow root (and
-removes its UI when the extension is reloaded, or a stale one from an earlier instance on start-up), and
-moves inside a fullscreen element when the page goes fullscreen (players that fullscreen the bare `<video>` element,
-rather than a container as YouTube does, show no overlay in fullscreen: nothing can be drawn inside a `<video>`).
-Videos inside iframes are not handled yet. Only one tab is captured at a time. The extension
-makes no network calls other than the WebSocket to the relay (and the Options page's health check), and sends nothing
-about the page.
+WebSocket, resampling to 16 kHz mono and sending 3,200-byte frames after `ready` (never more than 2 s held; a relay that
+sends no `ready` within 10 s of opening ends the session with "Relay did not answer"); the content script
+(`content.ts`, `ui.ts`, `fab.ts`) draws the button and subtitles inside one closed shadow root on a plain `div` host
+(and removes its UI when the extension is reloaded, or a stale one from an earlier instance on start-up). Players that
+fullscreen the bare `<video>` element, rather than a container as YouTube does, show no overlay in fullscreen: nothing
+can be drawn inside a `<video>`. On a page without a `<video>` the content script runs no timer and no scroll or
+pointer listener; it waits for a media event. Videos inside iframes are not handled yet. Only one tab is captured at a
+time. The extension makes no network calls other than the WebSocket to the relay (and the Options page's health
+check), and sends nothing about the page.
 
-Placeholders, both marked "coming soon": **Sketch** pauses the video and lays a translucent board over it (drawing on
-the paused video to ask for an explanation comes later); **Side view** opens Chrome's side panel with empty
-Transcript, Explain and Quiz sections.
+Protection against the page: a web page can make its content script send messages, so the content script may send
+only `getState` and `openSidePanel`, and writes no settings; the service worker answers only those from a tab, and only
+from the top frame of an active page (not one being prerendered or held in the back/forward cache; such a page asks
+again once it is shown). `start` and `stop` are
+accepted only from the side view, offscreen events only from the offscreen document, and the offscreen document
+listens only to the service worker. In-page handlers ignore events the page made up (`isTrusted` false). Each start has
+a random session id that the offscreen document echoes; late messages from an earlier session are dropped. A session
+ends when its tab starts loading a page of another origin, and a page restored from the back/forward cache asks for the
+state again.
 
-Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings, the bar's layout mode and
-fade rules, the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.
+Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings and relay URL rules, the
+message guard and session-id filter, the button's visibility, position and fade rules, the side view's status line,
+the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.

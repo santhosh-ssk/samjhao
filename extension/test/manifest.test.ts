@@ -12,9 +12,14 @@ test('manifest fields', () => {
   assert.equal(m.name, 'Samjhao');
   assert.equal(m.version, '0.1.0');
   assert.equal(m.minimum_chrome_version, '116');
-  assert.deepEqual([...m.permissions].sort(), ['activeTab', 'offscreen', 'sidePanel', 'storage', 'tabCapture']);
+  assert.deepEqual(
+    [...m.permissions].sort(),
+    ['activeTab', 'offscreen', 'scripting', 'sidePanel', 'storage', 'tabCapture'],
+  );
   assert.equal(m.host_permissions, undefined);
+  assert.equal(m.optional_host_permissions, undefined);
   assert.equal(m.web_accessible_resources, undefined);
+  assert.equal(m.externally_connectable, undefined);
   assert.equal(m.action.default_popup, undefined);
   assert.ok(m.action.default_title);
   assert.equal(m.background.type, 'module');
@@ -51,6 +56,12 @@ test('the content script and worklet are self-contained (no imports)', () => {
     const js = readFileSync(`${dist}${f}`, 'utf8');
     assert.ok(!/^\s*import[\s{*]/m.test(js) && !/\bimport\(/.test(js), f);
   }
+});
+
+test('the in-page UI uses no custom element name (a page could define it first)', () => {
+  const js = readFileSync(`${dist}content.js`, 'utf8');
+  assert.ok(!/samjhao-ui/.test(js));
+  assert.ok(!/createElement\(\s*["'][a-z]+-[a-z-]*["']/.test(js), 'content.js creates a custom element');
 });
 
 test('the built extension names no model id and no Sarvam host', () => {

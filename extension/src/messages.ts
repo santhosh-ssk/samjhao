@@ -85,6 +85,7 @@ export function parseRelayEvent(data: string): RelayEvent | null {
 
 export type SessionState = 'idle' | 'starting' | 'live' | 'error';
 
+/** The session, as the side view and the content script see it (kept in `chrome.storage.session`). */
 export interface Session {
   state: SessionState;
   tabId: number | null;
@@ -92,27 +93,57 @@ export interface Session {
   targetLang: string;
   /** Error code (relay code or one of the extension's own) when `state` is `error`. */
   code: string | null;
+  /** The language the relay reports for the latest speech. */
+  detected: string | null;
+  /** Free seconds left, from the relay's `ready` and `usage`. */
+  remainingSeconds: number | null;
+  /** A start that failed on one tab while a session ran on another (that session is kept). */
+  notice: { tabId: number; code: string } | null;
 }
+
+export const IDLE_SESSION: Readonly<Session> = {
+  state: 'idle',
+  tabId: null,
+  sourceLang: 'auto',
+  targetLang: 'hi-IN',
+  code: null,
+  detected: null,
+  remainingSeconds: null,
+  notice: null,
+};
+
+/** `chrome.storage.session` key of the session. */
+export const SESSION_KEY = 'session';
 
 /** Error codes the extension itself produces, next to the relay's. */
 export const LOCAL_CODES = {
   notInvoked: 'not_invoked',
+  cantRun: 'cant_run',
   captureFailed: 'capture_failed',
   relayUnreachable: 'relay_unreachable',
   relayClosed: 'relay_closed',
+  relayNoAnswer: 'relay_no_answer',
   badRelayUrl: 'bad_relay_url',
 } as const;
 
 // ---- content script / extension pages -> service worker ----
 
 export type ToBackground =
-  | { to: 'background'; type: 'start' }
+  // from the side view (an extension page, never a tab)
+  | { to: 'background'; type: 'start'; tabId: number }
   | { to: 'background'; type: 'stop' }
+  // from the content script
   | { to: 'background'; type: 'getState' }
   | { to: 'background'; type: 'openSidePanel' }
-  // from the offscreen document
-  | { to: 'background'; type: 'offscreenStatus'; state: 'starting' | 'live' | 'error' | 'ended'; code?: string }
-  | { to: 'background'; type: 'offscreenRelay'; event: RelayEvent };
+  // from the offscreen document, always with the id of the session they belong to
+  | {
+      to: 'background';
+      type: 'offscreenStatus';
+      sessionId: string;
+      state: 'starting' | 'live' | 'error' | 'ended';
+      code?: string;
+    }
+  | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: RelayEvent };
 
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {
@@ -123,7 +154,7 @@ export interface StateReply {
 // ---- service worker -> offscreen document ----
 
 export type ToOffscreen =
-  | { to: 'offscreen'; type: 'start'; streamId: string; tabId: number; settings: Settings }
+  | { to: 'offscreen'; type: 'start'; sessionId: string; streamId: string; tabId: number; settings: Settings }
   | { to: 'offscreen'; type: 'stop' }
   | { to: 'offscreen'; type: 'setVolume'; volume: number }
   | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string };
@@ -131,6 +162,8 @@ export type ToOffscreen =
 // ---- service worker -> content script ----
 
 export type ToContent =
+  /** Answered with `{ ok: true }`: tells the service worker the content script is present. */
+  | { to: 'content'; type: 'ping' }
   | { to: 'content'; type: 'session'; session: Session }
   | { to: 'content'; type: 'relay'; event: RelayEvent };
 

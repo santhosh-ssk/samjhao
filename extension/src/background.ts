@@ -1,32 +1,33 @@
 // Service worker: starts and stops sessions, keeps their state in chrome.storage.session (the worker may be
 // suspended at any time), and relays the offscreen document's events to the session's tab.
+import { acceptMessage, isCurrentSession } from './guard.js';
 import {
+  IDLE_SESSION,
   LOCAL_CODES,
+  SESSION_KEY,
   isMessageTo,
+  type RelayEvent,
   type Session,
   type StateReply,
   type ToBackground,
   type ToContent,
   type ToOffscreen,
 } from './messages.js';
-import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
+import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
 
-const SESSION_KEY = 'session';
 const OFFSCREEN_URL = 'offscreen.html';
+const PING_MS = 1_000;
 
-/** The stored session also remembers the page origin so a cross-origin navigation can end it. */
+/**
+ * The stored session also remembers the page origin, so a cross-origin navigation can end it, and the session id the
+ * offscreen document echoes in every message. Neither is sent to a tab.
+ */
 interface Stored extends Session {
   origin: string | null;
+  sessionId: string | null;
 }
 
-const IDLE: Stored = {
-  state: 'idle',
-  tabId: null,
-  sourceLang: DEFAULT_SETTINGS.sourceLang,
-  targetLang: DEFAULT_SETTINGS.targetLang,
-  code: null,
-  origin: null,
-};
+const IDLE: Stored = { ...IDLE_SESSION, origin: null, sessionId: null };
 
 let cached: Stored | null = null;
 let chain: Promise<unknown> = Promise.resolve();
@@ -41,7 +42,16 @@ function serial<T>(fn: () => Promise<T>): Promise<T> {
 const isActive = (s: Session): boolean => s.state === 'starting' || s.state === 'live';
 
 function publicSession(s: Stored): Session {
-  return { state: s.state, tabId: s.tabId, sourceLang: s.sourceLang, targetLang: s.targetLang, code: s.code };
+  return {
+    state: s.state,
+    tabId: s.tabId,
+    sourceLang: s.sourceLang,
+    targetLang: s.targetLang,
+    code: s.code,
+    detected: s.detected,
+    remainingSeconds: s.remainingSeconds,
+    notice: s.notice,
+  };
 }
 
 async function getSession(): Promise<Stored> {
@@ -104,7 +114,36 @@ async function closeOffscreen(): Promise<void> {
   }
 }
 
-async function startSession(tabId: number, origin: string | null): Promise<void> {
+/**
+ * A tab that was open before the extension was installed or reloaded has no content script: it is injected (the
+ * toolbar click or shortcut grants access through `activeTab`). False when the page does not allow scripts.
+ */
+async function ensureContentScript(tabId: number): Promise<boolean> {
+  const ping = chrome.tabs
+    .sendMessage(tabId, { to: 'content', type: 'ping' } satisfies ToContent)
+    .then((r: unknown) => typeof r === 'object' && r !== null && (r as { ok?: unknown }).ok === true)
+    .catch(() => false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), PING_MS)));
+  const present = await Promise.race([ping, timeout]);
+  clearTimeout(timer);
+  if (present) return true;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `invoked`: started from the toolbar icon or the shortcut on this tab, so a failure to reach the page means the
+ * page does not allow extensions; from the side view it means the tab was never invoked.
+ */
+async function startSession(tabId: number, origin: string | null, invoked: boolean): Promise<void> {
+  // A start from the side view has no URL; the tab's is visible when the tab may be captured (`activeTab`), and the
+  // origin is what lets a cross-origin navigation end the session.
+  origin ??= await chrome.tabs.get(tabId).then((t) => originOf(t.url), () => null);
   const settings = await loadSettings();
   let current = await getSession();
   // A tab already being captured cannot be captured again, so a restart on the same tab stops first.
@@ -112,53 +151,60 @@ async function startSession(tabId: number, origin: string | null): Promise<void>
     await stopSession();
     current = await getSession();
   }
+
+  const failStart = async (code: string): Promise<void> => {
+    if (current.tabId === tabId || !isActive(current)) {
+      await setSession({
+        ...IDLE,
+        state: 'error',
+        tabId,
+        sourceLang: settings.sourceLang,
+        targetLang: settings.targetLang,
+        code,
+        origin,
+      });
+      await closeOffscreen();
+    } else {
+      // the session on the other tab keeps running; the side view shows why this tab did not start
+      await setSession({ notice: { tabId, code } });
+      sendToTab(tabId, {
+        to: 'content',
+        type: 'session',
+        session: { ...IDLE_SESSION, state: 'error', tabId, code },
+      });
+    }
+  };
+
+  if (!(await ensureContentScript(tabId))) {
+    return failStart(invoked ? LOCAL_CODES.cantRun : LOCAL_CODES.notInvoked);
+  }
   // The stream id is single-use and expires within seconds: nothing slow between getting it and sending it.
   // A session on another tab is ended only once this tab can be captured; the offscreen `start` replaces it.
   let streamId: string;
   try {
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
   } catch {
-    if (current.tabId === tabId || !isActive(current)) {
-      await setSession({
-        state: 'error',
-        tabId,
-        sourceLang: settings.sourceLang,
-        targetLang: settings.targetLang,
-        code: LOCAL_CODES.notInvoked,
-        origin,
-      });
-      await closeOffscreen();
-    } else {
-      sendToTab(tabId, {
-        to: 'content',
-        type: 'session',
-        session: {
-          state: 'error',
-          tabId,
-          sourceLang: settings.sourceLang,
-          targetLang: settings.targetLang,
-          code: LOCAL_CODES.notInvoked,
-        },
-      });
-    }
-    return;
+    return failStart(invoked ? LOCAL_CODES.cantRun : LOCAL_CODES.notInvoked);
   }
   if (current.tabId !== null && current.tabId !== tabId) {
-    sendToTab(current.tabId, { to: 'content', type: 'session', session: { ...publicSession(IDLE), tabId: current.tabId } });
+    sendToTab(current.tabId, { to: 'content', type: 'session', session: { ...IDLE_SESSION, tabId: current.tabId } });
   }
+  const sessionId = crypto.randomUUID();
+  // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
+    ...IDLE,
     state: 'starting',
     tabId,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
-    code: null,
     origin,
+    sessionId,
   });
   try {
     await ensureOffscreen();
-    await sendToOffscreen({ to: 'offscreen', type: 'start', streamId, tabId, settings });
+    await sendToOffscreen({ to: 'offscreen', type: 'start', sessionId, streamId, tabId, settings });
   } catch {
-    await setSession({ state: 'error', code: LOCAL_CODES.captureFailed });
+    await setSession({ state: 'error', code: LOCAL_CODES.captureFailed, sessionId: null });
     await closeOffscreen();
   }
 }
@@ -171,27 +217,41 @@ async function stopSession(): Promise<void> {
   }
   await closeOffscreen();
   const s = await getSession();
-  if (s.state !== 'idle' || s.code !== null) await setSession({ state: 'idle', code: null });
+  if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null) {
+    await setSession({ state: 'idle', code: null, sessionId: null, detected: null, remainingSeconds: null, notice: null });
+  }
 }
 
 function toggle(tabId: number, url: string | undefined): Promise<void> {
   return serial(async () => {
     const s = await getSession();
     if (s.tabId === tabId && isActive(s)) await stopSession();
-    else await startSession(tabId, originOf(url));
+    else await startSession(tabId, originOf(url), true);
   });
 }
 
-chrome.action.onClicked.addListener((tab) => {
-  if (tab.id !== undefined) void toggle(tab.id, tab.url);
-});
+/**
+ * Toolbar icon or shortcut: toggles, and a start also opens the side view. `sidePanel.open` must be called at once
+ * in the user action, so whether this is a start is read from the in-memory copy; when the worker has just woken
+ * there is none and the side view is opened anyway.
+ */
+function invoked(tab: chrome.tabs.Tab): void {
+  if (tab.id === undefined) return;
+  const s = cached;
+  const stopping = s !== null && s.tabId === tab.id && isActive(s);
+  if (!stopping) chrome.sidePanel.open({ tabId: tab.id }).catch(() => undefined);
+  void toggle(tab.id, tab.url);
+}
+
+chrome.action.onClicked.addListener(invoked);
 
 chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== 'toggle-capture') return;
   if (tab?.id !== undefined) {
-    void toggle(tab.id, tab.url);
+    invoked(tab);
     return;
   }
+  // without the tab the side view cannot be opened in time; the toggle still works
   void chrome.tabs.query({ active: true, currentWindow: true }).then(([t]) => {
     if (t?.id !== undefined) void toggle(t.id, t.url);
   });
@@ -199,8 +259,9 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
 chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
   if (!isMessageTo(msg, 'background')) return;
-  // Only the extension's own pages, the offscreen document and its content scripts can reach this listener.
-  if (sender.id !== chrome.runtime.id) return;
+  // Content scripts may only ask for the state and open the side view; start and stop come from the side view, and
+  // offscreen events from the offscreen document only.
+  if (!acceptMessage(msg.type, sender, chrome.runtime.id)) return;
   return onMessage(msg, sender, sendResponse);
 });
 
@@ -209,47 +270,66 @@ function onMessage(
   sender: chrome.runtime.MessageSender,
   sendResponse: (reply: unknown) => void,
 ): boolean | undefined {
-  const tabId = sender.tab?.id;
   switch (msg.type) {
-    case 'openSidePanel':
+    case 'openSidePanel': {
       // Must be called promptly in response to the user's click: nothing is awaited before it.
+      const tabId = sender.tab?.id;
       if (tabId !== undefined) chrome.sidePanel.open({ tabId }).catch(() => undefined);
       return;
-    case 'start':
-      if (tabId !== undefined) void serial(() => startSession(tabId, sender.origin ?? originOf(sender.url)));
+    }
+    case 'start': {
+      const tabId = msg.tabId;
+      if (Number.isInteger(tabId) && tabId >= 0) void serial(() => startSession(tabId, null, false));
       return;
+    }
     case 'stop':
-      if (tabId !== undefined) {
-        void serial(async () => {
-          if ((await getSession()).tabId === tabId) await stopSession();
-        });
-      }
+      void serial(stopSession);
       return;
-    case 'getState':
+    case 'getState': {
+      const tabId = sender.tab?.id;
       if (tabId === undefined) return;
       void serial(() => stateFor(tabId, sender.origin ?? originOf(sender.url))).then(sendResponse, () =>
         sendResponse(null),
       );
       return true;
+    }
     case 'offscreenStatus':
-      if (sender.tab) return; // only the offscreen document sends these
       void serial(async () => {
         const s = await getSession();
-        if (!isActive(s)) return;
+        if (!isCurrentSession(msg.sessionId, s.sessionId) || !isActive(s)) return;
         if (msg.state === 'ended') return stopSession();
         if (msg.state === 'error') {
-          await setSession({ state: 'error', code: msg.code ?? 'internal' });
+          await setSession({ state: 'error', code: msg.code ?? 'internal', sessionId: null });
           return closeOffscreen();
         }
         if (s.state !== msg.state) await setSession({ state: msg.state });
       });
       return;
     case 'offscreenRelay':
-      if (sender.tab) return;
-      void getSession().then((s) => {
-        if (s.tabId !== null && isActive(s)) sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
+      void serial(async () => {
+        const s = await getSession();
+        if (!isCurrentSession(msg.sessionId, s.sessionId) || s.tabId === null || !isActive(s)) return;
+        sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
+        const patch = relayPatch(s, msg.event);
+        if (patch) await setSession(patch);
       });
       return;
+  }
+}
+
+/** What the side view shows from a relay event: remaining minutes and the detected language, when they change. */
+function relayPatch(s: Stored, e: RelayEvent): Partial<Stored> | null {
+  switch (e.type) {
+    case 'ready':
+      return { remainingSeconds: e.remainingSeconds, detected: null };
+    case 'usage':
+      return e.remainingSeconds === s.remainingSeconds ? null : { remainingSeconds: e.remainingSeconds };
+    case 'partial':
+      return e.lang && e.lang !== s.detected ? { detected: e.lang } : null;
+    case 'final':
+      return e.source.lang && e.source.lang !== s.detected ? { detected: e.source.lang } : null;
+    case 'error':
+      return null;
   }
 }
 
@@ -257,7 +337,7 @@ function onMessage(
 async function stateFor(tabId: number, origin: string | null): Promise<StateReply> {
   let s = await getSession();
   if (isActive(s) && !(await hasOffscreen())) {
-    s = await setSession({ state: 'idle', code: null });
+    s = await setSession({ state: 'idle', code: null, sessionId: null });
   }
   if (s.tabId === tabId && isActive(s)) {
     if (s.origin === null) s = await setSession({ origin });
@@ -278,10 +358,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
-chrome.tabs.onUpdated.addListener((tabId, info) => {
-  // `url` is only reported when the extension may see it; content-script start-up covers the other cases.
-  if (info.url === undefined) return;
-  const origin = originOf(info.url);
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  // A navigation starts loading; the URL is only known when the extension may see it (content-script start-up and
+  // `pageshow` cover the other cases).
+  if (info.status !== 'loading') return;
+  const url = info.url ?? tab.url;
+  if (url === undefined) return;
+  const origin = originOf(url);
   void serial(async () => {
     const s = await getSession();
     if (s.tabId === tabId && isActive(s) && s.origin !== null && origin !== s.origin) await stopSession();
@@ -304,7 +387,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (langsChanged) {
       // keeps the capture; only the relay connection restarts with the new languages
-      await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang });
+      await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang, detected: null });
       await sendToOffscreen({
         to: 'offscreen',
         type: 'setLanguages',

@@ -10,8 +10,6 @@ export interface Settings {
   devUser: string;
   subtitleSize: SubtitleSize;
   originalVolume: number;
-  /** The in-page bar shows only its chip. */
-  barCollapsed: boolean;
 }
 
 export const AUTO_LANG = 'auto';
@@ -26,19 +24,33 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   devUser: 'anonymous',
   subtitleSize: 'medium',
   originalVolume: 1,
-  barCollapsed: false,
 };
 
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
+/** Hosts for which unencrypted `ws://` is allowed: tab audio must not cross a network in the clear. */
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** Why `value` is not a usable relay URL, or null when it is. */
+export function relayUrlError(value: unknown): string | null {
+  if (typeof value !== 'string' || value.trim() === '') return 'Enter the relay address.';
+  let u: URL;
+  try {
+    u = new URL(value);
+  } catch {
+    return 'Not a valid address.';
+  }
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return 'The address must start with wss:// (or ws:// for this computer).';
+  if (u.search !== '' || u.hash !== '' || u.username !== '' || u.password !== '') {
+    return 'The address must not contain a query, a fragment or a user name.';
+  }
+  if (u.protocol === 'ws:' && !LOOPBACK_HOSTS.has(u.hostname)) {
+    return 'ws:// is not encrypted: use wss://, or ws:// only for localhost, 127.0.0.1 or [::1].';
+  }
+  return null;
+}
 
 export function isRelayUrl(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  try {
-    const u = new URL(value);
-    return (u.protocol === 'ws:' || u.protocol === 'wss:') && u.search === '' && u.hash === '';
-  } catch {
-    return false;
-  }
+  return relayUrlError(value) === null;
 }
 
 export function isDevUser(value: unknown): value is string {
@@ -60,7 +72,6 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof r.originalVolume === 'number' && Number.isFinite(r.originalVolume)) {
     s.originalVolume = Math.min(1, Math.max(0, r.originalVolume));
   }
-  if (typeof r.barCollapsed === 'boolean') s.barCollapsed = r.barCollapsed;
   return s;
 }
 

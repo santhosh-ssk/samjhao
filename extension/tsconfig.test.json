@@ -7,9 +7,11 @@
     "types": ["node", "chrome"]
   },
   "include": [
-    "src/bar.ts",
+    "src/fab.ts",
+    "src/guard.ts",
     "src/languages.ts",
     "src/messages.ts",
+    "src/panel-view.ts",
     "src/resample.ts",
     "src/settings.ts",
     "src/subtitles.ts",

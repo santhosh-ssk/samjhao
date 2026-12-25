@@ -28,18 +28,27 @@ Added:
   through an "Original volume" gain, and streams 3,200-byte frames to the relay after `ready` (at most 2 s held, one
   reconnect after an unexpected close). The service worker keeps the session in `chrome.storage.session`, shows an
   `ON` badge and stops on tab close or cross-origin navigation.
-- In-page UI in a closed shadow root: draggable launcher with state dot, popover (Start/Stop, language, size,
-  volume, status, free minutes), two-line subtitles with the original above and the live partial dimmed, plain
-  messages for relay errors, fullscreen support. Options page with "Test connection". Placeholders: Sketch board
-  over the paused video and a side panel with Transcript / Explain / Quiz, both "coming soon".
+- In-page UI in a closed shadow root: draggable round button with state dot, two-line subtitles with the original
+  above and the live partial dimmed, plain messages for relay errors, fullscreen support. Options page with "Test
+  connection". A side panel placeholder.
 - Extension tests: resampler, subtitle state (order, expiry, injected clock), error messages, settings, language
   list against the relay's, built manifest references.
 
 - Separate "Spoken language" (default Auto-detect, `source`) and "Subtitles in" (`target`) controls in the in-page
   UI and Options page; the live status shows the detected language; error `bad_source` has a plain message.
-- In-page controls moved to a slim top bar over the video (collapsible chip saved as `barCollapsed`, fades while
-  live, wraps on narrow videos), replacing the earlier floating button and panel. A reloaded extension's stale UI is
-  removed, and the content script tears itself down when its extension context is gone.
+- A reloaded extension's stale UI is removed, and the content script tears itself down when its extension context
+  is gone.
+- All controls moved into the side view (Start/Stop, status, and Settings / Sketch / Transcript / Explain / Quiz
+  tabs; the last four are "coming soon"). On the video only the subtitles and a small round "स" button remain; the
+  button opens the side view, can be dragged within the video and fades while live. The toolbar icon and shortcut also
+  open the side view on a start.
+- Review fixes: the in-page host is a plain `div` and in-page handlers ignore untrusted events; the content script can
+  no longer start, stop or change settings, and the service worker checks who sends each message type (offscreen and
+  side view included). A missing content script is injected on start (`scripting` permission), or the start fails
+  with "Samjhao can't run on this page.". Each session has an id so late offscreen events are dropped. Navigation:
+  back/forward-cache restores ask for the state again, prerendered pages are ignored, and a cross-origin load stops the
+  session. The relay URL must be `wss://` (or `ws://` to this computer); audio set-up failures release the capture;
+  a relay without `ready` within 10 s ends the session.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down).

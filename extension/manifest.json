@@ -4,7 +4,7 @@
   "description": "Live translated subtitles in Indian languages over any web video.",
   "version": "0.1.0",
   "minimum_chrome_version": "116",
-  "permissions": ["tabCapture", "offscreen", "sidePanel", "storage", "activeTab"],
+  "permissions": ["tabCapture", "offscreen", "sidePanel", "storage", "activeTab", "scripting"],
   "action": {
     "default_title": "Samjhao: start or stop subtitles on this tab",
     "default_icon": {
