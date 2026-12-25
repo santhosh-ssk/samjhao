@@ -1,0 +1,242 @@
+// Offscreen document: owns the tab audio and the relay WebSocket. Offscreen documents can use only
+// `chrome.runtime`, so everything else (storage, tabs) stays in the service worker.
+import { LOCAL_CODES, isMessageTo, parseRelayEvent, type RelayEvent, type ToBackground, type ToOffscreen } from './messages.js';
+import { FrameQueue, Resampler } from './resample.js';
+import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
+
+const RECONNECT_MS = 1_000;
+/**
+ * Unsent audio stays under 2 s: at most 0.5 s handed to the socket but not yet on the wire, 1.4 s of whole frames
+ * queued, and the frame still filling.
+ */
+const SEND_WHILE_BUFFERED_BELOW = 12_800;
+const MAX_QUEUED_FRAMES = 14;
+
+interface Capture {
+  stream: MediaStream;
+  ctx: AudioContext;
+  gain: GainNode;
+  source: MediaStreamAudioSourceNode;
+  worklet: AudioWorkletNode;
+  resampler: Resampler;
+  queue: FrameQueue;
+}
+
+interface Relay {
+  ws: WebSocket;
+  opened: boolean;
+  ready: boolean;
+}
+
+let capture: Capture | null = null;
+let relay: Relay | null = null;
+let settings: Settings | null = null;
+let reconnectUsed = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+/** Bumped by every start and teardown so an older, still-running start gives up. */
+let generation = 0;
+
+chrome.runtime.onMessage.addListener((msg: unknown, _sender, sendResponse) => {
+  if (!isMessageTo(msg, 'offscreen')) return;
+  handle(msg);
+  sendResponse({ ok: true });
+});
+
+function handle(msg: ToOffscreen): void {
+  switch (msg.type) {
+    case 'start':
+      void start(msg.streamId, msg.settings);
+      break;
+    case 'stop':
+      teardown();
+      break;
+    case 'setVolume':
+      if (settings) settings.originalVolume = msg.volume;
+      if (capture) capture.gain.gain.value = msg.volume;
+      break;
+    case 'setLanguages':
+      if (settings) {
+        settings.sourceLang = msg.sourceLang;
+        settings.targetLang = msg.targetLang;
+      }
+      if (capture) {
+        clearTimeout(reconnectTimer);
+        closeRelay();
+        reconnectUsed = false;
+        report({ to: 'background', type: 'offscreenStatus', state: 'starting' });
+        connect();
+      }
+      break;
+  }
+}
+
+async function start(streamId: string, s: Settings): Promise<void> {
+  teardown();
+  const gen = ++generation;
+  settings = { ...s };
+  reconnectUsed = false;
+  if (!isRelayUrl(s.relayUrl)) return fail(LOCAL_CODES.badRelayUrl);
+
+  let stream: MediaStream;
+  try {
+    // `mandatory` is Chrome's tab-capture constraint; the DOM types do not know it.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
+      video: false,
+    } as unknown as MediaStreamConstraints);
+  } catch {
+    if (gen === generation) fail(LOCAL_CODES.captureFailed);
+    return;
+  }
+  const ctx = new AudioContext();
+  try {
+    await ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+  } catch {
+    release(stream, ctx);
+    if (gen === generation) fail(LOCAL_CODES.captureFailed);
+    return;
+  }
+  if (gen !== generation) return release(stream, ctx);
+  let resampler: Resampler;
+  try {
+    resampler = new Resampler(ctx.sampleRate);
+  } catch {
+    release(stream, ctx);
+    return fail(LOCAL_CODES.captureFailed);
+  }
+
+  // Capturing mutes the tab; play it back through a gain node so it stays audible (the "Original volume").
+  const source = ctx.createMediaStreamSource(stream);
+  const gain = ctx.createGain();
+  gain.gain.value = s.originalVolume;
+  source.connect(gain).connect(ctx.destination);
+  // The worklet outputs silence; connecting it keeps it processing.
+  const worklet = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+  source.connect(worklet);
+  worklet.connect(ctx.destination);
+
+  const c: Capture = { stream, ctx, gain, source, worklet, resampler, queue: new FrameQueue(MAX_QUEUED_FRAMES) };
+  worklet.port.onmessage = (e: MessageEvent<Float32Array[]>) => onAudio(c, e.data);
+  for (const track of stream.getTracks()) {
+    track.addEventListener('ended', () => {
+      if (capture !== c) return;
+      teardown();
+      report({ to: 'background', type: 'offscreenStatus', state: 'ended' });
+    });
+  }
+  capture = c;
+  void ctx.resume().catch(() => undefined);
+  connect();
+}
+
+function onAudio(c: Capture, channels: Float32Array[]): void {
+  if (capture !== c || !Array.isArray(channels)) return;
+  c.queue.push(c.resampler.push(channels));
+  flush();
+}
+
+/** Sends queued frames once the relay is ready; until then the queue drops the oldest beyond its cap. */
+function flush(): void {
+  const r = relay;
+  if (!capture || !r || !r.ready || r.ws.readyState !== WebSocket.OPEN) return;
+  while (r.ws.bufferedAmount < SEND_WHILE_BUFFERED_BELOW) {
+    const frame = capture.queue.shift();
+    if (!frame) break;
+    r.ws.send(frame);
+  }
+}
+
+function connect(): void {
+  const s = settings;
+  if (!s || !capture) return;
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang));
+  } catch {
+    return fail(LOCAL_CODES.badRelayUrl);
+  }
+  ws.binaryType = 'arraybuffer';
+  const r: Relay = { ws, opened: false, ready: false };
+  relay = r;
+  ws.onopen = () => {
+    if (relay !== r) return;
+    r.opened = true;
+    ws.send(JSON.stringify({ type: 'auth', devUser: s.devUser }));
+  };
+  ws.onmessage = (e: MessageEvent) => {
+    if (relay !== r || typeof e.data !== 'string') return;
+    const event = parseRelayEvent(e.data);
+    if (!event) return;
+    forward(event);
+    if (event.type === 'ready') {
+      r.ready = true;
+      report({ to: 'background', type: 'offscreenStatus', state: 'live' });
+      flush();
+    } else if (event.type === 'error') {
+      fail(event.code);
+    }
+  };
+  ws.onclose = () => {
+    if (relay !== r) return;
+    relay = null;
+    onUnexpectedClose(r);
+  };
+}
+
+/** One reconnect after 1 s for a close without an error code; a second one ends the session. */
+function onUnexpectedClose(r: Relay): void {
+  if (!capture) return;
+  if (!reconnectUsed) {
+    reconnectUsed = true;
+    report({ to: 'background', type: 'offscreenStatus', state: 'starting' });
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      connect();
+    }, RECONNECT_MS);
+    return;
+  }
+  fail(r.opened ? LOCAL_CODES.relayClosed : LOCAL_CODES.relayUnreachable);
+}
+
+function fail(code: string): void {
+  teardown();
+  report({ to: 'background', type: 'offscreenStatus', state: 'error', code });
+}
+
+function closeRelay(): void {
+  const r = relay;
+  relay = null;
+  if (!r) return;
+  r.ws.onopen = r.ws.onmessage = r.ws.onclose = null;
+  if (r.ws.readyState === WebSocket.CONNECTING || r.ws.readyState === WebSocket.OPEN) r.ws.close(1000);
+}
+
+/** Stops everything: socket (code 1000), every track, the AudioContext. Safe to call at any time. */
+function teardown(): void {
+  generation++;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = undefined;
+  closeRelay();
+  const c = capture;
+  capture = null;
+  if (!c) return;
+  c.worklet.port.onmessage = null;
+  c.queue.clear();
+  c.source.disconnect();
+  c.worklet.disconnect();
+  c.gain.disconnect();
+  release(c.stream, c.ctx);
+}
+
+function release(stream: MediaStream, ctx: AudioContext): void {
+  for (const t of stream.getTracks()) t.stop();
+  void ctx.close().catch(() => undefined);
+}
+
+function forward(event: RelayEvent): void {
+  report({ to: 'background', type: 'offscreenRelay', event });
+}
+
+function report(msg: ToBackground): void {
+  chrome.runtime.sendMessage(msg).catch(() => undefined);
+}

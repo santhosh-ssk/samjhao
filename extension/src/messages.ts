@@ -1,0 +1,144 @@
+import type { Settings } from './settings.js';
+
+// ---- relay protocol (see README.md) ----
+
+export interface RelayReady {
+  type: 'ready';
+  userId: string;
+  remainingSeconds: number;
+}
+export interface RelayPartial {
+  type: 'partial';
+  text: string;
+  lang: string;
+}
+export interface RelayFinal {
+  type: 'final';
+  id: number;
+  source: { text: string; lang: string };
+  translated: { text: string; lang: string } | null;
+  translateMs: number;
+  error?: 'translate_failed';
+}
+export interface RelayUsage {
+  type: 'usage';
+  usedSeconds: number;
+  remainingSeconds: number;
+  sessionInr: number;
+}
+export interface RelayError {
+  type: 'error';
+  code: string;
+  message: string;
+}
+export type RelayEvent = RelayReady | RelayPartial | RelayFinal | RelayUsage | RelayError;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isText = (v: unknown): v is { text: string; lang: string } => isObj(v) && isStr(v.text) && isStr(v.lang);
+
+/** Parses one text frame from the relay; anything unknown or malformed gives null. */
+export function parseRelayEvent(data: string): RelayEvent | null {
+  let m: unknown;
+  try {
+    m = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!isObj(m)) return null;
+  switch (m.type) {
+    case 'ready':
+      return isNum(m.remainingSeconds)
+        ? { type: 'ready', userId: isStr(m.userId) ? m.userId : '', remainingSeconds: m.remainingSeconds }
+        : null;
+    case 'partial':
+      return isStr(m.text) && isStr(m.lang) ? { type: 'partial', text: m.text, lang: m.lang } : null;
+    case 'final': {
+      if (!isNum(m.id) || !isText(m.source) || !(m.translated === null || isText(m.translated))) return null;
+      return {
+        type: 'final',
+        id: m.id,
+        source: { text: m.source.text, lang: m.source.lang },
+        translated: m.translated === null ? null : { text: m.translated.text, lang: m.translated.lang },
+        translateMs: isNum(m.translateMs) ? m.translateMs : 0,
+        ...(m.error === 'translate_failed' ? { error: 'translate_failed' as const } : {}),
+      };
+    }
+    case 'usage':
+      return isNum(m.remainingSeconds)
+        ? {
+            type: 'usage',
+            usedSeconds: isNum(m.usedSeconds) ? m.usedSeconds : 0,
+            remainingSeconds: m.remainingSeconds,
+            sessionInr: isNum(m.sessionInr) ? m.sessionInr : 0,
+          }
+        : null;
+    case 'error':
+      return isStr(m.code) ? { type: 'error', code: m.code, message: isStr(m.message) ? m.message : '' } : null;
+    default:
+      return null;
+  }
+}
+
+// ---- session ----
+
+export type SessionState = 'idle' | 'starting' | 'live' | 'error';
+
+export interface Session {
+  state: SessionState;
+  tabId: number | null;
+  sourceLang: string;
+  targetLang: string;
+  /** Error code (relay code or one of the extension's own) when `state` is `error`. */
+  code: string | null;
+}
+
+/** Error codes the extension itself produces, next to the relay's. */
+export const LOCAL_CODES = {
+  notInvoked: 'not_invoked',
+  captureFailed: 'capture_failed',
+  relayUnreachable: 'relay_unreachable',
+  relayClosed: 'relay_closed',
+  badRelayUrl: 'bad_relay_url',
+} as const;
+
+// ---- content script / extension pages -> service worker ----
+
+export type ToBackground =
+  | { to: 'background'; type: 'start' }
+  | { to: 'background'; type: 'stop' }
+  | { to: 'background'; type: 'getState' }
+  | { to: 'background'; type: 'openSidePanel' }
+  // from the offscreen document
+  | { to: 'background'; type: 'offscreenStatus'; state: 'starting' | 'live' | 'error' | 'ended'; code?: string }
+  | { to: 'background'; type: 'offscreenRelay'; event: RelayEvent };
+
+/** Reply to `getState`: the session, and whether it belongs to the asking tab. */
+export interface StateReply {
+  session: Session;
+  thisTab: boolean;
+}
+
+// ---- service worker -> offscreen document ----
+
+export type ToOffscreen =
+  | { to: 'offscreen'; type: 'start'; streamId: string; tabId: number; settings: Settings }
+  | { to: 'offscreen'; type: 'stop' }
+  | { to: 'offscreen'; type: 'setVolume'; volume: number }
+  | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string };
+
+// ---- service worker -> content script ----
+
+export type ToContent =
+  | { to: 'content'; type: 'session'; session: Session }
+  | { to: 'content'; type: 'relay'; event: RelayEvent };
+
+export type AnyMessage = ToBackground | ToOffscreen | ToContent;
+
+export function isMessageTo<T extends AnyMessage['to']>(
+  m: unknown,
+  to: T,
+): m is Extract<AnyMessage, { to: T }> {
+  return isObj(m) && m.to === to && isStr(m.type);
+}

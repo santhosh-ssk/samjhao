@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Samjhao settings</title>
+    <link rel="stylesheet" href="page.css" />
+    <script type="module" src="options.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Samjhao settings</h1>
+      <section>
+        <form id="form" class="stack" novalidate>
+            <label>
+              Relay URL
+              <input id="relayUrl" type="url" spellcheck="false" autocomplete="off" aria-describedby="relayHelp" />
+              <span id="relayHelp" class="muted">A ws:// or wss:// address, for example ws://localhost:8787</span>
+            </label>
+            <div class="row">
+              <button id="test" type="button">Test connection</button>
+              <span id="testResult" role="status"></span>
+            </div>
+            <label>
+              Dev user name
+              <input id="devUser" type="text" spellcheck="false" autocomplete="off" aria-describedby="userHelp" />
+              <span id="userHelp" class="muted">Letters, digits, - and _, up to 40. Used until sign-in arrives.</span>
+            </label>
+            <label>
+              Spoken language
+              <select id="sourceLang" aria-label="Spoken language"></select>
+            </label>
+            <label>
+              Subtitles in
+              <select id="targetLang" aria-label="Subtitles in" aria-describedby="sameHint"></select>
+            </label>
+            <p id="sameHint" class="muted" hidden>Same language: subtitles will be a transcript.</p>
+            <fieldset>
+              <legend>Subtitle size</legend>
+              <label><input type="radio" name="subtitleSize" value="small" /> Small</label>
+              <label><input type="radio" name="subtitleSize" value="medium" /> Medium</label>
+              <label><input type="radio" name="subtitleSize" value="large" /> Large</label>
+            </fieldset>
+            <p id="saved" class="muted" role="status"></p>
+        </form>
+      </section>
+    </main>
+  </body>
+</html>

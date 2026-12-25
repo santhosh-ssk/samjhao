@@ -1,0 +1,45 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, "Noto Sans", "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  background: #101014;
+  color: #fff;
+}
+body { margin: 0; padding: 16px; }
+main { max-width: 560px; display: flex; flex-direction: column; gap: 16px; }
+.stack { display: flex; flex-direction: column; gap: 14px; }
+h1 { margin: 0; font-size: 20px; }
+h2 { margin: 0 0 4px; font-size: 16px; }
+p { margin: 0; }
+.muted { color: #c8c8c8; font-size: 13px; }
+section {
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  padding: 12px;
+}
+label { display: flex; flex-direction: column; gap: 4px; }
+input, select, button { font: inherit; color: inherit; }
+input[type="text"], input[type="url"], select {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: #1e1e24;
+}
+input[aria-invalid="true"] { border-color: #ff6b6b; }
+button {
+  border: 1px solid #ffd54a;
+  background: #ffd54a;
+  color: #111;
+  font-weight: 700;
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  align-self: flex-start;
+}
+fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: 12px; }
+legend { padding: 0; margin-bottom: 4px; }
+fieldset label { flex-direction: row; align-items: center; gap: 4px; }
+.row { display: flex; gap: 12px; align-items: center; }
+:focus-visible { outline: 3px solid #ffd54a; outline-offset: 2px; }

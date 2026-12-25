@@ -1,0 +1,18 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist-test",
+    "rootDir": ".",
+    "lib": ["ES2022"],
+    "types": ["node", "chrome"]
+  },
+  "include": [
+    "src/bar.ts",
+    "src/languages.ts",
+    "src/messages.ts",
+    "src/resample.ts",
+    "src/settings.ts",
+    "src/subtitles.ts",
+    "test"
+  ]
+}
