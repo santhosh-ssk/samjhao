@@ -17,6 +17,7 @@ import {
 } from './settings.js';
 import { TIMING_KEY, delayLine, parseTimings, type SentenceTiming } from './timing.js';
 import { TRANSCRIPT_KEY, atBottom, parseTranscript, transcriptText, type Transcript } from './transcript.js';
+import { VOICES_KEY, parseVoiceList, voiceDropdown, type VoiceList } from './voices.js';
 import { VOICE_STATS_KEY, parseVoiceStats, voiceStatsDetail, voiceStatsLine, type VoiceStats } from './voice-stats.js';
 
 const VOLUME_SAVE_MS = 100;
@@ -36,12 +37,16 @@ const volumeOut = $<HTMLOutputElement>('volumeOut');
 const sizeBtns = [...document.querySelectorAll<HTMLButtonElement>('button[data-size]')];
 const audioBtns = [...document.querySelectorAll<HTMLButtonElement>('button[data-audio]')];
 const showSubtitles = $<HTMLInputElement>('showSubtitles');
+const voiceRow = $<HTMLLabelElement>('voiceRow');
+const voiceSpeaker = $<HTMLSelectElement>('voiceSpeaker');
 const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 
 let session: Session = parseSession(undefined);
 let activeTabId: number | null = null;
 let timings: SentenceTiming[] = [];
 let voiceStats: VoiceStats | null = null;
+let voiceList: VoiceList | null = null;
+let shownSettings: Settings = mergeSettings(undefined);
 
 // ---- header: status and Start/Stop ----
 
@@ -88,6 +93,10 @@ void chrome.storage.session.get([SESSION_KEY, TIMING_KEY, VOICE_STATS_KEY]).then
   voiceStats = parseVoiceStats(got[VOICE_STATS_KEY]);
   render();
 });
+void chrome.storage.session.get(VOICES_KEY).then((got) => {
+  voiceList = parseVoiceList(got[VOICES_KEY]);
+  showVoices(shownSettings);
+});
 
 // ---- settings ----
 
@@ -104,7 +113,19 @@ for (const l of LANGUAGES) {
   addOption(targetLang, l.code, languageLabel(l));
 }
 
+/** The Voice dropdown: only with "Translated voice"; the labels are set with textContent only. */
+function showVoices(s: Settings): void {
+  voiceRow.hidden = s.audioMode !== 'translated';
+  const d = voiceDropdown(voiceList, s.voiceSpeaker);
+  voiceSpeaker.replaceChildren();
+  for (const o of d.options) addOption(voiceSpeaker, o.value, o.label);
+  voiceSpeaker.value = d.value;
+  voiceSpeaker.disabled = d.disabled;
+}
+
 function show(s: Settings): void {
+  shownSettings = s;
+  showVoices(s);
   sourceLang.value = s.sourceLang;
   targetLang.value = s.targetLang;
   sameHint.hidden = !sameLanguage(s.sourceLang, s.targetLang);
@@ -123,6 +144,7 @@ sourceLang.addEventListener('change', () => save({ sourceLang: sourceLang.value 
 targetLang.addEventListener('change', () => save({ targetLang: targetLang.value }));
 for (const b of sizeBtns) b.addEventListener('click', () => save({ subtitleSize: b.dataset.size as SubtitleSize }));
 for (const b of audioBtns) b.addEventListener('click', () => save({ audioMode: b.dataset.audio as AudioMode }));
+voiceSpeaker.addEventListener('change', () => save({ voiceSpeaker: voiceSpeaker.value }));
 showSubtitles.addEventListener('change', () => save({ showSubtitles: showSubtitles.checked }));
 
 // the slider fires on every step: saved at most every 100 ms, and once more when it is let go
@@ -157,6 +179,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes[VOICE_STATS_KEY]) {
     voiceStats = parseVoiceStats(changes[VOICE_STATS_KEY].newValue);
     render();
+  }
+  if (area === 'session' && changes[VOICES_KEY]) {
+    voiceList = parseVoiceList(changes[VOICES_KEY].newValue);
+    showVoices(shownSettings);
   }
   if (area === 'session' && changes[TRANSCRIPT_KEY]) showTranscript(parseTranscript(changes[TRANSCRIPT_KEY].newValue));
 });

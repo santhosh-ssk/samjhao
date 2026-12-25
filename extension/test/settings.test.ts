@@ -20,6 +20,7 @@ test('defaults', () => {
     originalVolume: 1,
     showSubtitles: true,
     audioMode: 'original',
+    voiceSpeaker: '',
   });
   assert.deepEqual(mergeSettings(null), DEFAULT_SETTINGS);
   assert.deepEqual(mergeSettings('nonsense'), DEFAULT_SETTINGS);
@@ -46,6 +47,7 @@ test('valid stored values override the defaults', () => {
       originalVolume: 0.4,
       showSubtitles: false,
       audioMode: 'translated',
+      voiceSpeaker: '',
     },
   );
 });

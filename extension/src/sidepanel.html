@@ -57,6 +57,10 @@
             <button type="button" class="choice" data-audio="translated" aria-pressed="false">Translated voice</button>
           </div>
         </div>
+        <label id="voiceRow" hidden>
+          <span>Voice</span>
+          <select id="voiceSpeaker"></select>
+        </label>
         <label>
           <span>Original volume <output id="volumeOut">100%</output></span>
           <input id="volume" type="range" min="0" max="100" step="1" />

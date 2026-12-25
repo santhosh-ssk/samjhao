@@ -52,7 +52,8 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `TRANSLATE_FALLBACK_MODEL` | `sarvam-translate:v1` (defaults file) | used when the source or target is outside `TRANSLATE_LANGS`; required |
 | `TRANSLATE_FALLBACK_MAX_CHARS` | `2000` (defaults file) | fallback model's input limit; required |
 | `TTS_MODEL` | see defaults file | Sarvam text-to-speech model; empty or unset switches the voice feature off (the relay still starts) |
-| `TTS_SPEAKER` | see defaults file | speaker, lower-case and specific to the model; required when `TTS_MODEL` is set |
+| `TTS_SPEAKER` | see defaults file | the default voice persona (letters, digits, `_ : . -`, max 64), specific to the model; required when `TTS_MODEL` is set |
+| `TTS_SPEAKERS` | see defaults file | personas a client may choose: comma-separated `id=Label` pairs (`id` alone uses the id as label; labels: letters, digits, spaces, `(` `)` `-`, max 40; at most 30 entries). `TTS_SPEAKER` is put in front if missing. An invalid entry fails start-up |
 | `TTS_LANGS` | 11 codes, see file (defaults file) | comma-separated language codes speech can be made in; required when `TTS_MODEL` is set |
 | `TTS_MAX_CHARS` | `2500` (defaults file) | per-request input limit, longer text is cut at the last whitespace before it; required when `TTS_MODEL` is set |
 | `TTS_URL` | `https://api.sarvam.ai/text-to-speech` | overridable for tests |
@@ -93,7 +94,9 @@ Usage is kept in memory (a `UsageStore` interface allows a database later), so i
 
 Endpoint: `/live?target=<code>&source=<code|auto>[&voice=1]`. `target` must be one of the 23 supported language codes
 (e.g. `hi-IN`, `ta-IN`, `en-IN`); `source` defaults to `auto`. A bad target gets `bad_target`. `voice=1` asks for
-translated speech (see below).
+translated speech (see below). `&speaker=<id>` picks the voice persona: it must be an id from `TTS_SPEAKERS` (else the
+connection closes with `bad_speaker`); absent means `TTS_SPEAKER`. It is used for every synthesis of the session, and
+`session_start` logs its position in the list as `speakerIndex`, never the text from the client.
 
 Client to relay:
 1. Text JSON `{"type":"auth","devUser":"name"}` within 5 seconds (else `auth_timeout`). With `AUTH_DISABLED=1`
@@ -111,7 +114,7 @@ Relay to client (text JSON):
 
 | Message | Meaning |
 |---|---|
-| `{"type":"ready","userId","remainingSeconds","voice","voiceStream"}` | speech socket is open; start sending audio. `voice` is `true` only when `voice=1` was requested, `TTS_MODEL` is set and the target language is in `TTS_LANGS`; `voiceStream` is `true` when `voice` is and `TTS_STREAMING` is `1` |
+| `{"type":"ready","userId","remainingSeconds","voice","voiceStream"}` | speech socket is open; start sending audio. `voice` is `true` only when `voice=1` was requested, `TTS_MODEL` is set and the target language is in `TTS_LANGS`; `voiceStream` is `true` when `voice` is and `TTS_STREAMING` is `1`. Only when `voice` is `true`: `"voices":[{"id","label"}]` (the personas to choose from) and `"voiceId"` (the one in use) |
 | `{"type":"partial","text","lang"}` | cumulative live transcript in the spoken language |
 | `{"type":"final","id","part","source":{"text","lang"},"translated":{"text","lang"}\|null,"translateMs"}` | one piece of speech; `id` rises by one, always in spoken order; `part` is `"sentence"` (cut at an end mark, or the end of an utterance) or `"clause"` (cut inside a sentence: at a clause mark, after 240 characters or by the wait limit); `translated` is `null` when target is `en-IN` or equals the spoken language, or with `"error":"translate_failed"` |
 | `{"type":"audio","id","mime","data"}` or `{"type":"audio","id","error"}` | whole-clip speech (`voiceStream` false) for the final with the same `id`, only when `ready.voice` is `true`: `data` is base64 audio, `mime` is `audio/mpeg` or `audio/wav` (from `TTS_CODEC`); `error` is `tts_failed` or `skipped` |
@@ -137,7 +140,7 @@ matter); when the last emitted word itself is revised, the words before it are u
 with the same letter, is skipped (a different word may be new speech and is kept). With
 `SEGMENT_CLAUSE_MIN_CHARS=0` and `SEGMENT_MAX_WAIT_MS=0` the cut rules are round 2's.
 
-Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
+Error codes: `bad_target`, `bad_speaker`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.
 
 Translated voice: after sending a `final` whose shown text is in the target language (the translation, or the source
@@ -218,7 +221,12 @@ window; a session on another tab is shown as "Live on another tab", with Stop. B
 first, sent as `source`), "Subtitles in" (default Hindi, sent as `target`), a "Subtitles on video" switch (on by
 default; off hides the subtitle box only, the round button stays), "Audio" ("Original", the default, or "Translated
 voice"), subtitle size, "Original volume" and a link to the Options page. Changes are saved at once and apply to a
-live session at once: a language or audio change reconnects to the relay and keeps the capture. **Transcript** lists
+live session at once. Under "Audio", with "Translated voice", a **Voice** dropdown lists the personas the relay
+offered in its last `ready` (kept in `chrome.storage.session`; before any it shows a disabled "Start once to load
+voices"). The choice is the setting `voiceSpeaker` (`''` = the relay's default) and is sent as `&speaker=`; changing
+it while live reconnects and clears the playback queue. If the saved persona is not in a new list (or the relay
+answers `bad_speaker`), the setting goes back to `''` and the status reads "That voice isn't available now; using the
+default." until Stop. A language, voice or audio change reconnects to the relay and keeps the capture. **Transcript** lists
 the current session's sentences in order, each with the original small and dim above the translation (the original
 alone when there is none), newest at the bottom; it follows the newest line unless you scroll up, when a "Jump to
 latest" button appears. "Copy" puts the translated lines on the clipboard as plain text and "Clear" empties the list.

@@ -102,6 +102,16 @@ Added:
     when the last emitted word is revised ("buy" to "by"), aligns on the words before it, so the next word is not
     lost; the player waits 25 s (not 5 s) for a sentence's first frame, so a slow first byte or whole-clip fallback
     still plays; the backlog pace test no longer depends on which of two requests reaches the fake server first.
+- Round 4, voice persona (the voice sounded like an old person): the Settings tab has a Voice dropdown.
+  - Relay: `TTS_SPEAKERS` (`id=Label` list, only from the environment; `TTS_SPEAKER` stays the default and is put in
+    front if missing; invalid entries fail start-up). `ready` gains `voices` and `voiceId` when voice is on. `/live`
+    takes `&speaker=<id>`; an id outside the list closes with `bad_speaker`; it is used for the stream and the
+    whole-clip call alike and logged as `speakerIndex` only. `defaults.conf` lists six personas.
+  - Extension: setting `voiceSpeaker` (`''` = default); the service worker keeps the last list in
+    `chrome.storage.session`; the dropdown shows only with "Translated voice" ("Start once to load voices" before any
+    list); a change reconnects without a new capture and clears the queue; a saved persona missing from a new list (or
+    `bad_speaker`) falls back to `''` with a status line. The URL builder adds `&speaker=` only with voice and a valid id.
+  - Offline tests for both sides. Not yet tried against Sarvam or in a browser.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).

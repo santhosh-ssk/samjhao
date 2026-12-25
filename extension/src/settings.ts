@@ -1,4 +1,5 @@
 import { isLanguage } from './languages.js';
+import { isVoiceId } from './voices.js';
 
 export type SubtitleSize = 'small' | 'medium' | 'large';
 
@@ -16,6 +17,8 @@ export interface Settings {
   /** Draw the subtitle box over the video. */
   showSubtitles: boolean;
   audioMode: AudioMode;
+  /** The voice persona asked of the relay; `''` is the relay's default. */
+  voiceSpeaker: string;
 }
 
 export const AUTO_LANG = 'auto';
@@ -32,6 +35,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   originalVolume: 1,
   showSubtitles: true,
   audioMode: 'original',
+  voiceSpeaker: '',
 };
 
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
@@ -82,6 +86,7 @@ export function mergeSettings(raw: unknown): Settings {
   }
   if (typeof r.showSubtitles === 'boolean') s.showSubtitles = r.showSubtitles;
   if (r.audioMode === 'original' || r.audioMode === 'translated') s.audioMode = r.audioMode;
+  if (isVoiceId(r.voiceSpeaker)) s.voiceSpeaker = r.voiceSpeaker;
   return s;
 }
 
@@ -97,10 +102,20 @@ export function sameLanguage(sourceLang: string, targetLang: string): boolean {
   return sourceLang !== AUTO_LANG && sourceLang === targetLang;
 }
 
-/** The relay's live socket URL for a pair of languages; `voice` asks the relay for translated speech. */
-export function buildRelayUrl(relayUrl: string, targetLang: string, sourceLang: string, voice = false): string {
+/**
+ * The relay's live socket URL for a pair of languages; `voice` asks the relay for translated speech, in the persona
+ * `speaker` when that is set and valid (anything else leaves the relay's default).
+ */
+export function buildRelayUrl(
+  relayUrl: string,
+  targetLang: string,
+  sourceLang: string,
+  voice = false,
+  speaker = '',
+): string {
   const url = `${relayUrl}/live?target=${encodeURIComponent(targetLang)}&source=${encodeURIComponent(sourceLang)}`;
-  return voice ? `${url}&voice=1` : url;
+  if (!voice) return url;
+  return isVoiceId(speaker) ? `${url}&voice=1&speaker=${encodeURIComponent(speaker)}` : `${url}&voice=1`;
 }
 
 export async function loadSettings(): Promise<Settings> {

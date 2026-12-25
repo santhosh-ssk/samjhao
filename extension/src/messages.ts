@@ -1,6 +1,7 @@
 import type { AudioMode, Settings } from './settings.js';
 import { parseTiming, type SentenceTiming } from './timing.js';
 import type { VoiceStats } from './voice-stats.js';
+import { isVoiceId, parseVoices, type Voice } from './voices.js';
 
 // ---- relay protocol (see README.md) ----
 
@@ -12,6 +13,9 @@ export interface RelayReady {
   voice: boolean;
   /** Speech comes streamed (`audio_start`, binary frames, `audio_end`) rather than as whole `audio` clips. */
   voiceStream: boolean;
+  /** The personas to choose from and the one in use; only when `voice` is true. */
+  voices?: Voice[];
+  voiceId?: string;
 }
 export interface RelayPartial {
   type: 'partial';
@@ -95,16 +99,20 @@ export function parseRelayEvent(data: string): RelayEvent | null {
   }
   if (!isObj(m)) return null;
   switch (m.type) {
-    case 'ready':
-      return isNum(m.remainingSeconds)
-        ? {
-            type: 'ready',
-            userId: isStr(m.userId) ? m.userId : '',
-            remainingSeconds: m.remainingSeconds,
-            voice: m.voice === true,
-            voiceStream: m.voiceStream === true,
-          }
-        : null;
+    case 'ready': {
+      if (!isNum(m.remainingSeconds)) return null;
+      const voice = m.voice === true;
+      const voices = voice ? parseVoices(m.voices) : [];
+      return {
+        type: 'ready',
+        userId: isStr(m.userId) ? m.userId : '',
+        remainingSeconds: m.remainingSeconds,
+        voice,
+        voiceStream: m.voiceStream === true,
+        ...(voices.length > 0 ? { voices } : {}),
+        ...(voice && isStr(m.voiceId) && isVoiceId(m.voiceId) ? { voiceId: m.voiceId } : {}),
+      };
+    }
     case 'partial':
       return isStr(m.text) && isStr(m.lang) ? { type: 'partial', text: m.text, lang: m.lang } : null;
     case 'final': {
@@ -178,6 +186,8 @@ export interface Session {
   voiceRequested: boolean;
   /** The relay's answer to that (`ready.voice`); null until it has answered. */
   voice: boolean | null;
+  /** The saved voice was not in the relay's list and the default is used; shown in the status line until stop. */
+  voiceFellBack: boolean;
 }
 
 export const IDLE_SESSION: Readonly<Session> = {
@@ -191,6 +201,7 @@ export const IDLE_SESSION: Readonly<Session> = {
   notice: null,
   voiceRequested: false,
   voice: null,
+  voiceFellBack: false,
 };
 
 /** `chrome.storage.session` key of the session. */
@@ -242,7 +253,8 @@ export type ToOffscreen =
   | { to: 'offscreen'; type: 'stop' }
   | { to: 'offscreen'; type: 'setVolume'; volume: number }
   | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string }
-  | { to: 'offscreen'; type: 'setAudioMode'; audioMode: AudioMode };
+  | { to: 'offscreen'; type: 'setAudioMode'; audioMode: AudioMode }
+  | { to: 'offscreen'; type: 'setVoiceSpeaker'; voiceSpeaker: string };
 
 // ---- service worker -> content script ----
 

@@ -2,6 +2,7 @@
 import { IDLE_SESSION, type Session, type SessionState } from './messages.js';
 import { languageName } from './languages.js';
 import { errorMessage, liveStatus } from './subtitles.js';
+import { VOICE_FELL_BACK } from './voices.js';
 
 export interface PanelView {
   status: string;
@@ -49,6 +50,7 @@ function stateText(s: Session): string {
       return 'Starting…';
     case 'live':
       if (s.voiceRequested && s.voice === false) return voiceUnavailable(s.targetLang);
+      if (s.voiceFellBack) return VOICE_FELL_BACK;
       return liveStatus(s.sourceLang, s.targetLang, s.detected);
     case 'error':
       return errorMessage(s.code);
@@ -79,5 +81,6 @@ export function parseSession(raw: unknown): Session {
     notice,
     voiceRequested: raw.voiceRequested === true,
     voice: typeof raw.voice === 'boolean' ? raw.voice : null,
+    voiceFellBack: raw.voiceFellBack === true,
   };
 }

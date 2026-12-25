@@ -125,6 +125,13 @@ function handle(msg: ToOffscreen): void {
       if (settings) settings.audioMode = msg.audioMode;
       restartRelay();
       break;
+    case 'setVoiceSpeaker': {
+      const changed = settings !== null && settings.voiceSpeaker !== msg.voiceSpeaker;
+      if (settings) settings.voiceSpeaker = msg.voiceSpeaker;
+      // the new persona is used by the next relay connection; the playback queue goes with the old one
+      if (changed && settings?.audioMode === 'translated') restartRelay();
+      break;
+    }
   }
 }
 
@@ -402,7 +409,7 @@ function connect(): void {
   if (!s || !capture) return;
   let ws: WebSocket;
   try {
-    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang, s.audioMode === 'translated'));
+    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang, s.audioMode === 'translated', s.voiceSpeaker));
   } catch {
     return fail(LOCAL_CODES.badRelayUrl);
   }
@@ -428,6 +435,15 @@ function connect(): void {
     if (!event) return;
     // speech is played here and timing goes to the service worker only: neither is forwarded to the tab
     switch (event.type) {
+      case 'error':
+        if (event.code === 'bad_speaker' && s.voiceSpeaker !== '') {
+          // the saved persona is not in the relay's list any more: once more with the default (the service worker
+          // resets the setting when the new `ready` brings the list)
+          s.voiceSpeaker = '';
+          restartRelay();
+          return;
+        }
+        break;
       case 'audio':
         return onSpeech(r, event);
       case 'audio_start':

@@ -13,7 +13,8 @@ import {
   type ToContent,
   type ToOffscreen,
 } from './messages.js';
-import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
+import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings } from './settings.js';
+import { VOICES_KEY, parseVoiceList, voiceMissing, type VoiceList } from './voices.js';
 import {
   TRANSCRIPT_KEY,
   addFinal,
@@ -72,6 +73,7 @@ function publicSession(s: Stored): Session {
     notice: s.notice,
     voiceRequested: s.voiceRequested,
     voice: s.voice,
+    voiceFellBack: s.voiceFellBack,
   };
 }
 
@@ -259,7 +261,7 @@ async function stopSession(): Promise<void> {
   }
   await closeOffscreen();
   const s = await getSession();
-  if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null) {
+  if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null || s.voiceFellBack) {
     await setSession({
       state: 'idle',
       code: null,
@@ -269,6 +271,7 @@ async function stopSession(): Promise<void> {
       notice: null,
       voiceRequested: false,
       voice: null,
+      voiceFellBack: false,
     });
   }
 }
@@ -366,8 +369,10 @@ function onMessage(
         // speech is played in the offscreen document; neither it nor the transcript goes to a web page
         if (!FORWARDED_TYPES.has((msg.event as { type: string }).type)) return;
         sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
-        if (msg.event.type === 'ready') await setTranscript(onReady(await getTranscript()));
-        else if (msg.event.type === 'final') await setTranscript(addFinal(await getTranscript(), msg.event));
+        if (msg.event.type === 'ready') {
+          await setTranscript(onReady(await getTranscript()));
+          if (await rememberVoices(msg.event)) await setSession({ voiceFellBack: true });
+        } else if (msg.event.type === 'final') await setTranscript(addFinal(await getTranscript(), msg.event));
         const patch = relayPatch(s, msg.event);
         if (patch) await setSession(patch);
       });
@@ -392,6 +397,22 @@ function onMessage(
       });
       return;
   }
+}
+
+/**
+ * Keeps the relay's voice list for the Settings dropdown. Returns true when the saved voice is not in it: the setting
+ * goes back to the default (`''`) and the caller tells the side view.
+ */
+async function rememberVoices(e: ForwardedRelayEvent & { type: 'ready' }): Promise<boolean> {
+  if (!e.voice || !e.voices || e.voices.length === 0) return false;
+  const saved = (await loadSettings()).voiceSpeaker;
+  const prev = parseVoiceList((await chrome.storage.session.get(VOICES_KEY))[VOICES_KEY]);
+  // `voiceId` is the relay's default only while no persona was asked for
+  const list: VoiceList = { voices: e.voices, voiceId: saved === '' ? (e.voiceId ?? '') : (prev?.voiceId ?? '') };
+  await chrome.storage.session.set({ [VOICES_KEY]: list });
+  if (!voiceMissing(list, saved)) return false;
+  await saveSettings({ voiceSpeaker: '' });
+  return true;
 }
 
 /** What the side view shows from a relay event: remaining minutes and the detected language, when they change. */
@@ -461,6 +482,18 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (after.originalVolume !== before.originalVolume) {
       await sendToOffscreen({ to: 'offscreen', type: 'setVolume', volume: after.originalVolume }).catch(() => undefined);
+    }
+    if (after.voiceSpeaker !== before.voiceSpeaker) {
+      // same path as a language change: a new relay connection, the capture stays; the offscreen document clears the
+      // playback queue with the old connection
+      if (after.voiceSpeaker !== '' && s.voiceFellBack) await setSession({ voiceFellBack: false });
+      // not after the fall-back to the default: that connection is already the one with the default, and its `ready`
+      // has been seen
+      const fellBack = after.voiceSpeaker === '' && s.voiceFellBack;
+      if (after.audioMode === 'translated' && !fellBack) await setSession({ voice: null });
+      await sendToOffscreen({ to: 'offscreen', type: 'setVoiceSpeaker', voiceSpeaker: after.voiceSpeaker }).catch(
+        () => undefined,
+      );
     }
     if (after.audioMode !== before.audioMode) {
       // same path as a language change: the relay connection restarts, the capture stays
