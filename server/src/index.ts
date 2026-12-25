@@ -33,28 +33,42 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
   const sessions = new Set<Session>();
 
   const server = http.createServer((req, res) => {
-    const path = (req.url ?? '').split('?')[0];
-    if (req.method === 'GET' && path === '/healthz') {
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
-      return;
+    try {
+      const path = (req.url ?? '').split('?')[0];
+      if (req.method === 'GET' && path === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not_found"}');
+    } catch {
+      if (!res.headersSent) res.writeHead(400).end();
+      else res.destroy();
     }
-    res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not_found"}');
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/live') {
-      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-      return;
+    socket.on('error', () => socket.destroy());
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      if (url.pathname !== '/live') {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          const target = url.searchParams.get('target') ?? '';
+          const source = url.searchParams.get('source') || 'auto';
+          const session = new Session(ws, { target, source }, { config, limits, log, timers: opts.timers });
+          sessions.add(session);
+          void session.done.then(() => sessions.delete(session));
+        } catch {
+          ws.terminate();
+        }
+      });
+    } catch {
+      socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const target = url.searchParams.get('target') ?? '';
-      const source = url.searchParams.get('source') || 'auto';
-      const session = new Session(ws, { target, source }, { config, limits, log, timers: opts.timers });
-      sessions.add(session);
-      void session.done.then(() => sessions.delete(session));
-    });
   });
 
   await new Promise<void>((resolve, reject) => {

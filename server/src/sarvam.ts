@@ -18,6 +18,8 @@ export interface SttHandlers {
 
 export interface SttConnection {
   send(audio: Buffer): void;
+  /** Bytes queued for the upstream socket but not yet written out. */
+  bufferedAmount(): number;
   close(): void;
 }
 
@@ -85,6 +87,7 @@ export function openStt(config: Config, params: SttParams, handlers: SttHandlers
     send(audio) {
       if (ws.readyState === WebSocket.OPEN) ws.send(audio, { binary: true });
     },
+    bufferedAmount: () => ws.bufferedAmount,
     close() {
       if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
       else if (ws.readyState === WebSocket.OPEN) ws.close(1000);
@@ -109,6 +112,7 @@ export async function translate(
   input: string,
   source: string,
   target: string,
+  onAttempt?: (chars: number) => void,
 ): Promise<TranslateResult> {
   const src = toTranslateCode(source);
   const tgt = toTranslateCode(target);
@@ -123,6 +127,7 @@ export async function translate(
   if (model.startsWith('mayura')) body['mode'] = config.translateMode;
 
   for (let attempt = 0; ; attempt++) {
+    onAttempt?.(text.length);
     const res = await fetch(config.translateUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'api-subscription-key': config.sarvamApiKey },
