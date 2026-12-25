@@ -58,6 +58,18 @@ test('a failed start on this tab while another tab is live shows why', () => {
   assert.equal(panelView(s({ state: 'live', tabId: 9, notice: { tabId: 5, code: 'not_invoked' } }), 9).status, 'Live · Auto-detect → Hindi');
 });
 
+test('voice requested but not available for the language: says so', () => {
+  const status = (patch: Partial<Session>): string =>
+    panelView(s({ state: 'live', tabId: 5, targetLang: 'ur-IN', ...patch }), 5).status;
+  assert.equal(
+    status({ voiceRequested: true, voice: false }),
+    "Voice isn't available for Urdu; showing subtitles.",
+  );
+  assert.equal(status({ voiceRequested: true, voice: true }), 'Live · Auto-detect → Urdu');
+  assert.equal(status({ voiceRequested: true, voice: null }), 'Live · Auto-detect → Urdu', 'not answered yet');
+  assert.equal(status({ voiceRequested: false, voice: false }), 'Live · Auto-detect → Urdu', 'voice was not asked for');
+});
+
 test('remaining minutes', () => {
   assert.equal(remainingText(60), '1 free minute left');
   assert.equal(remainingText(179), '2 free minutes left');
@@ -71,4 +83,7 @@ test('parseSession: malformed stored values become idle defaults', () => {
   assert.deepEqual(parseSession({ state: 'weird', tabId: 'a', remainingSeconds: Number.NaN, notice: { tabId: 1 } }), IDLE_SESSION);
   const full = s({ state: 'live', tabId: 3, code: null, detected: 'en-IN', remainingSeconds: 12, notice: { tabId: 4, code: 'x' } });
   assert.deepEqual(parseSession({ ...full, origin: 'https://a', sessionId: 'secret' }), full, 'extra stored fields are not passed on');
+  const voiced = s({ state: 'live', tabId: 3, voiceRequested: true, voice: false });
+  assert.deepEqual(parseSession({ ...voiced }), voiced);
+  assert.deepEqual(parseSession({ voiceRequested: 'yes', voice: 'no' }), IDLE_SESSION);
 });

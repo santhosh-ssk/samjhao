@@ -44,6 +44,17 @@
             <button type="button" class="choice" data-size="large" aria-pressed="false">Large</button>
           </div>
         </div>
+        <label class="switch">
+          <input id="showSubtitles" type="checkbox" role="switch" />
+          Subtitles on video
+        </label>
+        <div>
+          <p id="audioLabel">Audio</p>
+          <div class="row" role="group" aria-labelledby="audioLabel">
+            <button type="button" class="choice" data-audio="original" aria-pressed="false">Original</button>
+            <button type="button" class="choice" data-audio="translated" aria-pressed="false">Translated voice</button>
+          </div>
+        </div>
         <label>
           <span>Original volume <output id="volumeOut">100%</output></span>
           <input id="volume" type="range" min="0" max="100" step="1" />
@@ -57,9 +68,14 @@
         <p class="muted">Coming soon</p>
       </section>
       <section id="panel-transcript" role="tabpanel" aria-labelledby="tab-transcript" tabindex="0" hidden>
-        <h2>Transcript</h2>
-        <p>Transcript: the full transcript and translation of this video, as it plays.</p>
-        <p class="muted">Coming soon</p>
+        <div class="row transcript-bar">
+          <h2>Transcript</h2>
+          <button id="tCopy" type="button" class="choice">Copy</button>
+          <button id="tClear" type="button" class="choice">Clear</button>
+        </div>
+        <p id="tEmpty" class="muted">Nothing yet. The sentences appear here as the video plays.</p>
+        <div id="tList" class="transcript" role="log" aria-label="Transcript" tabindex="0" hidden></div>
+        <button id="tJump" type="button" hidden>Jump to latest</button>
       </section>
       <section id="panel-explain" role="tabpanel" aria-labelledby="tab-explain" tabindex="0" hidden>
         <h2>Explain</h2>

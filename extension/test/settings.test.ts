@@ -18,6 +18,8 @@ test('defaults', () => {
     devUser: 'anonymous',
     subtitleSize: 'medium',
     originalVolume: 1,
+    showSubtitles: true,
+    audioMode: 'original',
   });
   assert.deepEqual(mergeSettings(null), DEFAULT_SETTINGS);
   assert.deepEqual(mergeSettings('nonsense'), DEFAULT_SETTINGS);
@@ -32,6 +34,8 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
+      showSubtitles: false,
+      audioMode: 'translated',
     }),
     {
       relayUrl: 'wss://relay.example.org',
@@ -40,8 +44,27 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
+      showSubtitles: false,
+      audioMode: 'translated',
     },
   );
+});
+
+test('showSubtitles and audioMode: defaults and fallbacks', () => {
+  assert.equal(mergeSettings({}).showSubtitles, true);
+  assert.equal(mergeSettings({}).audioMode, 'original');
+  assert.equal(mergeSettings({ showSubtitles: false }).showSubtitles, false);
+  assert.equal(mergeSettings({ showSubtitles: 'no' }).showSubtitles, true);
+  assert.equal(mergeSettings({ showSubtitles: 0 }).showSubtitles, true);
+  assert.equal(mergeSettings({ audioMode: 'translated' }).audioMode, 'translated');
+  assert.equal(mergeSettings({ audioMode: 'dubbed' }).audioMode, 'original');
+  assert.equal(mergeSettings({ audioMode: true }).audioMode, 'original');
+});
+
+test('buildRelayUrl carries voice=1 only when asked', () => {
+  assert.equal(buildRelayUrl('ws://localhost:8787', 'ta-IN', 'auto', true), 'ws://localhost:8787/live?target=ta-IN&source=auto&voice=1');
+  assert.equal(buildRelayUrl('ws://localhost:8787', 'ta-IN', 'auto', false), 'ws://localhost:8787/live?target=ta-IN&source=auto');
+  assert.ok(!buildRelayUrl('ws://localhost:8787', 'ta-IN', 'auto').includes('voice'));
 });
 
 test('sourceLang: auto or a known language, anything else falls back to auto', () => {

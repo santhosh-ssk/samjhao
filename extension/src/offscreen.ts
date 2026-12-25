@@ -1,8 +1,17 @@
 // Offscreen document: owns the tab audio and the relay WebSocket. Offscreen documents can use only
 // `chrome.runtime`, so everything else (storage, tabs) stays in the service worker.
-import { LOCAL_CODES, isMessageTo, parseRelayEvent, type RelayEvent, type ToBackground, type ToOffscreen } from './messages.js';
+import {
+  LOCAL_CODES,
+  isMessageTo,
+  parseRelayEvent,
+  type ForwardedRelayEvent,
+  type RelayAudio,
+  type ToBackground,
+  type ToOffscreen,
+} from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
 import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
+import { base64ToBytes, originalGain, queueRule } from './voice.js';
 
 const RECONNECT_MS = 1_000;
 /**
@@ -28,7 +37,14 @@ interface Relay {
   ws: WebSocket;
   opened: boolean;
   ready: boolean;
+  /** The relay said it will send speech (`ready.voice`). */
+  voice: boolean;
   readyTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface Clip {
+  id: number;
+  buffer: AudioBuffer;
 }
 
 let capture: Capture | null = null;
@@ -40,6 +56,13 @@ let reconnectUsed = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 /** Bumped by every start and teardown so an older, still-running start gives up. */
 let generation = 0;
+
+// Translated voice: decoded clips wait here and play one at a time, in id order.
+let clips: Clip[] = [];
+let playing: AudioBufferSourceNode | null = null;
+let decodeChain: Promise<void> = Promise.resolve();
+/** Bumped whenever the queue is cleared, so a clip still decoding is thrown away. */
+let voiceGeneration = 0;
 
 chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
   // only the service worker: content scripts (sender.tab set) and other extensions are ignored
@@ -59,22 +82,100 @@ function handle(msg: ToOffscreen): void {
       break;
     case 'setVolume':
       if (settings) settings.originalVolume = msg.volume;
-      if (capture) capture.gain.gain.value = msg.volume;
+      applyGain();
       break;
     case 'setLanguages':
       if (settings) {
         settings.sourceLang = msg.sourceLang;
         settings.targetLang = msg.targetLang;
       }
-      if (capture) {
-        clearTimeout(reconnectTimer);
-        closeRelay();
-        reconnectUsed = false;
-        status('starting');
-        connect();
-      }
+      restartRelay();
+      break;
+    case 'setAudioMode':
+      if (settings) settings.audioMode = msg.audioMode;
+      restartRelay();
       break;
   }
+}
+
+/** A new relay connection without a new capture (language or audio mode changed). */
+function restartRelay(): void {
+  if (!capture) return;
+  clearTimeout(reconnectTimer);
+  closeRelay();
+  reconnectUsed = false;
+  status('starting');
+  connect();
+}
+
+/** The original audio is turned down only while the relay really sends the translated voice. */
+function applyGain(): void {
+  if (!capture || !settings) return;
+  const voiceOn = relay !== null && relay.ready && relay.voice;
+  capture.gain.gain.value = originalGain(settings.audioMode, voiceOn, settings.originalVolume);
+}
+
+// ---- translated voice ----
+
+function onSpeech(r: Relay, event: RelayAudio): void {
+  const c = capture;
+  if (!c || !settings || settings.audioMode !== 'translated' || !r.ready || !r.voice) return;
+  if (event.data === undefined) return; // skipped or failed: nothing to play
+  const data = event.data;
+  const gen = voiceGeneration;
+  const ctx = c.ctx;
+  // decoded one after another, so clips reach the queue in the order the relay sent them
+  decodeChain = decodeChain.then(async () => {
+    if (gen !== voiceGeneration) return;
+    try {
+      const buffer = await ctx.decodeAudioData(base64ToBytes(data).buffer as ArrayBuffer);
+      if (gen !== voiceGeneration) return;
+      let at = clips.length;
+      while (at > 0 && (clips[at - 1] as Clip).id > event.id) at--;
+      clips.splice(at, 0, { id: event.id, buffer });
+      clips.splice(0, queueRule(clips.length).drop); // staying live: the oldest waiting clip goes first
+      playNext();
+    } catch {
+      // undecodable audio: that sentence stays silent
+    }
+  });
+}
+
+/** Starts the next clip when none is playing: at a faster rate when several wait, dropping the oldest beyond three. */
+function playNext(): void {
+  const c = capture;
+  if (!c || playing || clips.length === 0) return;
+  const { drop, rate } = queueRule(clips.length);
+  clips.splice(0, drop);
+  const clip = clips.shift();
+  if (!clip) return;
+  const src = c.ctx.createBufferSource();
+  src.buffer = clip.buffer;
+  src.playbackRate.value = rate;
+  src.connect(c.ctx.destination);
+  playing = src;
+  src.onended = () => {
+    if (playing !== src) return;
+    playing = null;
+    playNext();
+  };
+  src.start();
+}
+
+/** Clears the queue and cuts the current clip (stop, error, language or mode change). */
+function stopVoice(): void {
+  voiceGeneration++;
+  clips = [];
+  const src = playing;
+  playing = null;
+  if (!src) return;
+  src.onended = null;
+  try {
+    src.stop();
+  } catch {
+    // already ended
+  }
+  src.disconnect();
 }
 
 async function start(id: string, streamId: string, s: Settings): Promise<void> {
@@ -156,12 +257,12 @@ function connect(): void {
   if (!s || !capture) return;
   let ws: WebSocket;
   try {
-    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang));
+    ws = new WebSocket(buildRelayUrl(s.relayUrl, s.targetLang, s.sourceLang, s.audioMode === 'translated'));
   } catch {
     return fail(LOCAL_CODES.badRelayUrl);
   }
   ws.binaryType = 'arraybuffer';
-  const r: Relay = { ws, opened: false, ready: false };
+  const r: Relay = { ws, opened: false, ready: false, voice: false };
   relay = r;
   ws.onopen = () => {
     if (relay !== r) return;
@@ -175,10 +276,16 @@ function connect(): void {
     if (relay !== r || typeof e.data !== 'string') return;
     const event = parseRelayEvent(e.data);
     if (!event) return;
+    if (event.type === 'audio') {
+      onSpeech(r, event); // played here, never forwarded
+      return;
+    }
     forward(event);
     if (event.type === 'ready') {
       r.ready = true;
+      r.voice = event.voice;
       clearTimeout(r.readyTimer);
+      applyGain();
       status('live');
       flush();
     } else if (event.type === 'error') {
@@ -188,6 +295,8 @@ function connect(): void {
   ws.onclose = () => {
     if (relay !== r) return;
     relay = null;
+    stopVoice();
+    applyGain();
     clearTimeout(r.readyTimer);
     onUnexpectedClose(r);
   };
@@ -216,6 +325,8 @@ function fail(code: string): void {
 function closeRelay(): void {
   const r = relay;
   relay = null;
+  stopVoice();
+  applyGain(); // no voice without a connection: the original is back at the user's volume
   if (!r) return;
   clearTimeout(r.readyTimer);
   r.ws.onopen = r.ws.onmessage = r.ws.onclose = null;
@@ -244,7 +355,7 @@ function release(stream: MediaStream, ctx: AudioContext | null): void {
   void ctx?.close().catch(() => undefined);
 }
 
-function forward(event: RelayEvent): void {
+function forward(event: ForwardedRelayEvent): void {
   report({ to: 'background', type: 'offscreenRelay', sessionId, event });
 }
 

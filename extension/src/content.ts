@@ -2,7 +2,7 @@
 // service worker relays. It sends nothing about the page anywhere, writes no settings, and sends only `getState`
 // and `openSidePanel`: everything else is controlled from the side view.
 import { fabVisible, type Rect } from './fab.js';
-import { IDLE_SESSION, isMessageTo, type RelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
+import { IDLE_SESSION, isMessageTo, type ForwardedRelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
 import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
 import { SubtitleState } from './subtitles.js';
 import { HOST_ATTR, Overlay } from './ui.js';
@@ -82,7 +82,7 @@ function main(): () => void {
     if (at !== null) subtitleTimer = setTimeout(render, Math.max(0, at - performance.now()) + 10);
   };
 
-  const onRelay = (e: RelayEvent): void => {
+  const onRelay = (e: ForwardedRelayEvent): void => {
     switch (e.type) {
       case 'ready':
         subtitles.reset();
@@ -126,7 +126,7 @@ function main(): () => void {
     );
   };
 
-  // ---- settings (read only: the subtitle size) ----
+  // ---- settings (read only: the subtitle size and the subtitles switch) ----
 
   const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
     if (area === 'local' && changes[SETTINGS_KEY]) overlay.setSettings(mergeSettings(changes[SETTINGS_KEY].newValue));

@@ -1,6 +1,6 @@
 // Side view: Start/Stop and the status for the active tab of this window, then the Settings, Sketch, Transcript,
-// Explain and Quiz tabs (all but Settings are placeholders). Settings are saved at once; the service worker applies
-// them to a live session.
+// Explain and Quiz tabs (Sketch, Explain and Quiz are placeholders). Settings are saved at once; the service worker
+// applies them to a live session. The Transcript tab shows the list the service worker keeps in storage.session.
 import { LANGUAGES, languageLabel } from './languages.js';
 import { SESSION_KEY, type Session, type ToBackground } from './messages.js';
 import { panelView, parseSession } from './panel-view.js';
@@ -11,9 +11,11 @@ import {
   mergeSettings,
   sameLanguage,
   saveSettings,
+  type AudioMode,
   type Settings,
   type SubtitleSize,
 } from './settings.js';
+import { TRANSCRIPT_KEY, atBottom, parseTranscript, transcriptText, type Transcript } from './transcript.js';
 
 const VOLUME_SAVE_MS = 100;
 
@@ -28,6 +30,8 @@ const sameHint = $<HTMLParagraphElement>('sameHint');
 const volume = $<HTMLInputElement>('volume');
 const volumeOut = $<HTMLOutputElement>('volumeOut');
 const sizeBtns = [...document.querySelectorAll<HTMLButtonElement>('button[data-size]')];
+const audioBtns = [...document.querySelectorAll<HTMLButtonElement>('button[data-audio]')];
+const showSubtitles = $<HTMLInputElement>('showSubtitles');
 const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 
 let session: Session = parseSession(undefined);
@@ -90,6 +94,8 @@ function show(s: Settings): void {
   targetLang.value = s.targetLang;
   sameHint.hidden = !sameLanguage(s.sourceLang, s.targetLang);
   for (const b of sizeBtns) b.setAttribute('aria-pressed', String(b.dataset.size === s.subtitleSize));
+  for (const b of audioBtns) b.setAttribute('aria-pressed', String(b.dataset.audio === s.audioMode));
+  showSubtitles.checked = s.showSubtitles;
   const pct = String(Math.round(s.originalVolume * 100));
   // do not move the slider under the user's pointer while it is being moved
   if (document.activeElement !== volume) volume.value = pct;
@@ -101,6 +107,8 @@ const save = (patch: Partial<Settings>): void => void saveSettings(patch).then(s
 sourceLang.addEventListener('change', () => save({ sourceLang: sourceLang.value }));
 targetLang.addEventListener('change', () => save({ targetLang: targetLang.value }));
 for (const b of sizeBtns) b.addEventListener('click', () => save({ subtitleSize: b.dataset.size as SubtitleSize }));
+for (const b of audioBtns) b.addEventListener('click', () => save({ audioMode: b.dataset.audio as AudioMode }));
+showSubtitles.addEventListener('change', () => save({ showSubtitles: showSubtitles.checked }));
 
 // the slider fires on every step: saved at most every 100 ms, and once more when it is let go
 let volumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -127,7 +135,69 @@ chrome.storage.onChanged.addListener((changes, area) => {
     session = parseSession(changes[SESSION_KEY].newValue);
     render();
   }
+  if (area === 'session' && changes[TRANSCRIPT_KEY]) showTranscript(parseTranscript(changes[TRANSCRIPT_KEY].newValue));
 });
+
+// ---- transcript (text is set with textContent only) ----
+
+const tList = $<HTMLDivElement>('tList');
+const tEmpty = $<HTMLParagraphElement>('tEmpty');
+const tJump = $<HTMLButtonElement>('tJump');
+const tCopy = $<HTMLButtonElement>('tCopy');
+const tClear = $<HTMLButtonElement>('tClear');
+
+let transcript: Transcript = parseTranscript(undefined);
+/** The list follows the newest line until the user scrolls up. */
+let following = true;
+
+function line(cls: string, text: string): HTMLDivElement {
+  const d = document.createElement('div');
+  d.className = cls;
+  d.dir = 'auto';
+  d.textContent = text;
+  return d;
+}
+
+function showTranscript(t: Transcript): void {
+  transcript = t;
+  const items = t.entries.map((e) => {
+    const item = document.createElement('div');
+    if (e.translated === null) item.append(line('t-main', e.source));
+    else item.append(line('t-orig', e.source), line('t-main', e.translated));
+    return item;
+  });
+  tList.replaceChildren(...items);
+  tList.hidden = items.length === 0;
+  tEmpty.hidden = items.length > 0;
+  if (following) tList.scrollTop = tList.scrollHeight;
+  tJump.hidden = following || items.length === 0;
+}
+
+tList.addEventListener('scroll', () => {
+  following = atBottom(tList.scrollTop, tList.clientHeight, tList.scrollHeight);
+  tJump.hidden = following;
+});
+tJump.addEventListener('click', () => {
+  following = true;
+  tList.scrollTop = tList.scrollHeight;
+  tJump.hidden = true;
+});
+tClear.addEventListener('click', () => send({ to: 'background', type: 'clearTranscript' }));
+
+let copyTimer: ReturnType<typeof setTimeout> | undefined;
+tCopy.addEventListener('click', () => {
+  const done = (label: string): void => {
+    tCopy.textContent = label;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => (tCopy.textContent = 'Copy'), 1500);
+  };
+  navigator.clipboard.writeText(transcriptText(transcript)).then(
+    () => done('Copied'),
+    () => done('Copy failed'),
+  );
+});
+
+void chrome.storage.session.get(TRANSCRIPT_KEY).then((got) => showTranscript(parseTranscript(got[TRANSCRIPT_KEY])));
 
 // ---- tabs (ARIA tabs: arrow keys, Home and End move and select) ----
 
@@ -140,6 +210,8 @@ function select(tab: HTMLButtonElement, focus: boolean): void {
     if (panel) panel.hidden = !selected;
   }
   if (focus) tab.focus();
+  // a list drawn while its tab was hidden has no size: follow the newest line once it is shown
+  if (tab.id === 'tab-transcript' && following) tList.scrollTop = tList.scrollHeight;
 }
 
 for (const t of tabs) {

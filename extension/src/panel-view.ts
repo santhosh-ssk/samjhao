@@ -1,5 +1,6 @@
 // Pure: what the side view's header shows for the stored session and the active tab; sidepanel.ts applies it.
 import { IDLE_SESSION, type Session, type SessionState } from './messages.js';
+import { languageName } from './languages.js';
 import { errorMessage, liveStatus } from './subtitles.js';
 
 export interface PanelView {
@@ -35,6 +36,11 @@ export function panelView(s: Session, activeTabId: number | null): PanelView {
   };
 }
 
+/** Voice was asked for but the relay cannot make it for the language: the original audio stays on. */
+export function voiceUnavailable(targetLang: string): string {
+  return `Voice isn't available for ${languageName(targetLang)}; showing subtitles.`;
+}
+
 function stateText(s: Session): string {
   switch (s.state) {
     case 'idle':
@@ -42,6 +48,7 @@ function stateText(s: Session): string {
     case 'starting':
       return 'Starting…';
     case 'live':
+      if (s.voiceRequested && s.voice === false) return voiceUnavailable(s.targetLang);
       return liveStatus(s.sourceLang, s.targetLang, s.detected);
     case 'error':
       return errorMessage(s.code);
@@ -70,5 +77,7 @@ export function parseSession(raw: unknown): Session {
       ? raw.remainingSeconds
       : null,
     notice,
+    voiceRequested: raw.voiceRequested === true,
+    voice: typeof raw.voice === 'boolean' ? raw.voice : null,
   };
 }

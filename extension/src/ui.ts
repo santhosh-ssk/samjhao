@@ -42,6 +42,7 @@ export class Overlay {
   /** This tab's session state, or null when the session is elsewhere. */
   private state: SessionState | null = null;
   private settings: Settings | null = null;
+  private view: SubtitleView = { main: null, original: null, notTranslated: false, partial: null };
   private anchor: Rect = { left: 0, top: 0, width: 0, height: 0 };
   /** Where the user dragged the FAB, relative to its default place; kept for the page's lifetime. */
   private offset: Point = { x: 0, y: 0 };
@@ -115,9 +116,12 @@ export class Overlay {
   setSettings(s: Settings): void {
     this.settings = s;
     this.placeSubtitles();
+    this.setSubtitles(this.view); // the switch may have changed
   }
 
+  /** Draws the view; with subtitles switched off the box stays hidden (the round button is not affected). */
   setSubtitles(view: SubtitleView): void {
+    this.view = view;
     this.subPartial.textContent = view.partial ?? '';
     this.subPartial.hidden = !view.partial;
     this.subOrig.textContent = view.original ?? '';
@@ -125,7 +129,7 @@ export class Overlay {
     this.subMainText.textContent = view.main ?? '';
     this.subMark.hidden = !view.notTranslated;
     this.subMain.hidden = !view.main;
-    this.subs.hidden = !view.main && !view.partial;
+    this.subs.hidden = this.settings?.showSubtitles === false || (!view.main && !view.partial);
   }
 
   /** Places everything relative to `rect`: the video, or the viewport when there is none. */
