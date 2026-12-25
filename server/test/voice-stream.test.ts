@@ -241,6 +241,8 @@ async function run(opts: {
       TTS_STREAM_URL: opts.speech.streamUrl,
       AUTH_DISABLED: '1',
       PORT: '0',
+      // short test sentences then never need a faster voice, so only the backlog moves the pace (fit tested apart)
+      TTS_CHARS_PER_SEC: '40',
       ...(opts.env ?? {}),
     }),
   );

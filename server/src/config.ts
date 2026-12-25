@@ -31,6 +31,10 @@ export interface Config {
   readonly ttsCodec: 'mp3' | 'wav';
   readonly ttsSampleRate: number;
   readonly ttsPace: number;
+  /** Highest pace asked for when the voice is fitted to the speaker's time and the backlog (never below `ttsPace`). */
+  readonly ttsPaceMax: number;
+  /** Starting estimate of speech characters per second at pace 1.0; each session then learns its own. */
+  readonly ttsCharsPerSec: number;
   readonly ttsInrPer1k: number;
   /** Speech is synthesised with the HTTP stream endpoint and forwarded as it arrives; false is the whole-clip call. */
   readonly ttsStreaming: boolean;
@@ -39,6 +43,10 @@ export interface Config {
   readonly ttsStreamSampleRate: number;
   /** Sent as `silence_duration_ms` on the speech-to-text connection; undefined sends nothing. */
   readonly sttSilenceMs: number | undefined;
+  /** Shortest piece cut at a clause mark; 0 switches clause cutting off. */
+  readonly segmentClauseMinChars: number;
+  /** Un-emitted words pending longer than this are cut; 0 switches the wait limit off. */
+  readonly segmentMaxWaitMs: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -94,6 +102,8 @@ function loadTts(
   | 'ttsCodec'
   | 'ttsSampleRate'
   | 'ttsPace'
+  | 'ttsPaceMax'
+  | 'ttsCharsPerSec'
   | 'ttsInrPer1k'
   | 'ttsStreaming'
   | 'ttsStreamUrl'
@@ -109,6 +119,11 @@ function loadTts(
   }
   const pace = num(env, 'TTS_PACE', 1.0);
   if (pace < 0.5 || pace > 2) throw new Error('Invalid number for TTS_PACE: expected 0.5-2.0');
+  const paceMax = num(env, 'TTS_PACE_MAX', 1.5);
+  if (paceMax < 1 || paceMax > 2) throw new Error('Invalid number for TTS_PACE_MAX: expected 1.0-2.0');
+  if (pace > paceMax) throw new Error('Invalid number for TTS_PACE: must not be above TTS_PACE_MAX');
+  const charsPerSec = num(env, 'TTS_CHARS_PER_SEC', 14);
+  if (charsPerSec < 5 || charsPerSec > 40) throw new Error('Invalid number for TTS_CHARS_PER_SEC: expected 5-40');
   const streaming = str(env, 'TTS_STREAMING', '1').trim();
   if (streaming !== '0' && streaming !== '1') throw new Error('Invalid value for TTS_STREAMING: expected 0 or 1');
   const streamRate = num(env, 'TTS_STREAM_SAMPLE_RATE', 24000);
@@ -125,6 +140,8 @@ function loadTts(
     ttsCodec: codec,
     ttsSampleRate: sampleRate,
     ttsPace: pace,
+    ttsPaceMax: paceMax,
+    ttsCharsPerSec: charsPerSec,
     ttsInrPer1k: num(env, 'TTS_INR_PER_1K', 3.0),
     ttsStreaming: streaming === '1',
     ttsStreamUrl: str(env, 'TTS_STREAM_URL', 'https://api.sarvam.ai/text-to-speech/stream'),
@@ -138,6 +155,17 @@ function sttSilence(env: Env): number | undefined {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 200 || n > 2000) {
     throw new Error('Invalid number for STT_SILENCE_MS: expected an integer 200-2000');
+  }
+  return n;
+}
+
+/** An integer in `min`-`max`, or 0 (off); unset or empty gives `def`. */
+function intOrOff(env: Env, name: string, def: number, min: number, max: number): number {
+  const raw = (env[name] ?? '').trim();
+  if (raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || (n !== 0 && (n < min || n > max))) {
+    throw new Error(`Invalid number for ${name}: expected 0 (off) or an integer ${min}-${max}`);
   }
   return n;
 }
@@ -158,6 +186,8 @@ export function loadConfig(env: Env = process.env): Config {
     sttModel: required(env, 'STT_MODEL'),
     sttStreamType: required(env, 'STT_STREAM_TYPE'),
     sttSilenceMs: sttSilence(env),
+    segmentClauseMinChars: intOrOff(env, 'SEGMENT_CLAUSE_MIN_CHARS', 45, 20, 200),
+    segmentMaxWaitMs: intOrOff(env, 'SEGMENT_MAX_WAIT_MS', 6_000, 2_000, 20_000),
     translateModel: required(env, 'TRANSLATE_MODEL'),
     translateMode: (env['TRANSLATE_MODE'] ?? '').trim(),
     translateMaxChars: positiveInt(env, 'TRANSLATE_MAX_CHARS'),

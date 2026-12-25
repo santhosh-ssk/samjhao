@@ -115,6 +115,46 @@ test('streamed speech settings: defaults and accepted values', () => {
   assert.equal(loadConfig(testEnv({ STT_SILENCE_MS: '2000' })).sttSilenceMs, 2000);
 });
 
+test('segmenter and voice-fit settings: defaults, accepted values, 0 is off, invalid values name the variable', () => {
+  const c = loadConfig(testEnv());
+  assert.equal(c.segmentClauseMinChars, 45);
+  assert.equal(c.segmentMaxWaitMs, 6000);
+  assert.equal(c.ttsPaceMax, 1.5);
+  assert.equal(c.ttsCharsPerSec, 14);
+  const set = (env: Record<string, string>): ReturnType<typeof loadConfig> => loadConfig(testEnv({ ...ttsTestEnv, ...env }));
+  assert.equal(set({ SEGMENT_CLAUSE_MIN_CHARS: '0' }).segmentClauseMinChars, 0);
+  assert.equal(set({ SEGMENT_CLAUSE_MIN_CHARS: '20' }).segmentClauseMinChars, 20);
+  assert.equal(set({ SEGMENT_CLAUSE_MIN_CHARS: '200' }).segmentClauseMinChars, 200);
+  assert.equal(set({ SEGMENT_MAX_WAIT_MS: '0' }).segmentMaxWaitMs, 0);
+  assert.equal(set({ SEGMENT_MAX_WAIT_MS: '2000' }).segmentMaxWaitMs, 2000);
+  assert.equal(set({ SEGMENT_MAX_WAIT_MS: '20000' }).segmentMaxWaitMs, 20000);
+  assert.equal(set({ TTS_PACE_MAX: '2' }).ttsPaceMax, 2);
+  assert.equal(set({ TTS_PACE_MAX: '1' }).ttsPaceMax, 1);
+  assert.equal(set({ TTS_CHARS_PER_SEC: '5' }).ttsCharsPerSec, 5);
+  assert.equal(set({ TTS_CHARS_PER_SEC: '40' }).ttsCharsPerSec, 40);
+  assert.equal(set({ TTS_PACE: '1.8', TTS_PACE_MAX: '1.8' }).ttsPace, 1.8);
+  for (const [name, value] of [
+    ['SEGMENT_CLAUSE_MIN_CHARS', '19'],
+    ['SEGMENT_CLAUSE_MIN_CHARS', '201'],
+    ['SEGMENT_CLAUSE_MIN_CHARS', '45.5'],
+    ['SEGMENT_CLAUSE_MIN_CHARS', 'x'],
+    ['SEGMENT_CLAUSE_MIN_CHARS', '-1'],
+    ['SEGMENT_MAX_WAIT_MS', '1999'],
+    ['SEGMENT_MAX_WAIT_MS', '20001'],
+    ['SEGMENT_MAX_WAIT_MS', 'soon'],
+    ['TTS_PACE_MAX', '0.9'],
+    ['TTS_PACE_MAX', '2.1'],
+    ['TTS_PACE_MAX', 'x'],
+    ['TTS_CHARS_PER_SEC', '4'],
+    ['TTS_CHARS_PER_SEC', '41'],
+    ['TTS_CHARS_PER_SEC', 'x'],
+  ] as const) {
+    assert.throws(() => set({ [name]: value }), new RegExp(name), `${name}=${value}`);
+  }
+  // the base pace may not be above the highest pace
+  assert.throws(() => set({ TTS_PACE: '1.8' }), /TTS_PACE/);
+});
+
 test('language sets and model choice', () => {
   const langs = loadConfig(testEnv()).translateLangs;
   assert.equal(ALL_LANGS.size, 23);

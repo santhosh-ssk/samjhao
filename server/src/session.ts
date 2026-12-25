@@ -1,7 +1,7 @@
 import type WebSocket from 'ws';
 import type { Config } from './config.js';
 import { ALL_LANGS, toTranslateCode } from './languages.js';
-import { Segmenter } from './segmenter.js';
+import { Segmenter, type Piece } from './segmenter.js';
 import * as sarvam from './sarvam.js';
 import type {
   StreamOptions,
@@ -77,6 +77,10 @@ interface Timing {
   translateMs: number;
   ttsFirstMs?: number;
   ttsTotalMs?: number;
+  /** The pace the speech was requested at. */
+  pace?: number;
+  /** Length of the streamed speech forwarded; absent for whole clips (their length is not known). */
+  audioMs?: number;
 }
 
 interface TtsJob {
@@ -87,6 +91,15 @@ interface TtsJob {
   msg?: Record<string, unknown>;
 }
 
+/** The player's counters a client reports (`client_stats`); logged at session end only, never acted on. */
+export interface ClientStats {
+  received: number;
+  started: number;
+  finished: number;
+  dropped: number;
+  queuedMs: number;
+}
+
 const MAX_TTS_INFLIGHT = 2;
 const MAX_TTS_WAITING = 3;
 /** Speech audio queued for the client but not yet written; beyond it the sentence is cut off as `tts_failed`. */
@@ -94,6 +107,8 @@ const MAX_CLIENT_AUDIO_BUFFER = 2_000_000;
 /** Samples kept per stage for the session-end percentiles. */
 const MAX_STAGE_SAMPLES = 2_000;
 const MAX_FRAME_BYTES = 16_000;
+/** Longest text message read from a client after auth (`client_stats`). */
+const MAX_CLIENT_TEXT = 2_048;
 const BYTES_PER_SECOND = 32_000;
 const AUDIO_BURST_SECONDS = 3;
 const MAX_STT_BUFFER_BYTES = 1_000_000;
@@ -106,7 +121,7 @@ export class Session {
 
   private readonly timers: SessionTimers;
   private readonly now: () => Date;
-  private readonly segmenter = new Segmenter();
+  private readonly segmenter: Segmenter;
   private readonly openSttFn: NonNullable<SessionDeps['openStt']>;
   private readonly translateFn: NonNullable<SessionDeps['translate']>;
   private readonly synthesizeFn: NonNullable<SessionDeps['synthesize']>;
@@ -125,6 +140,9 @@ export class Session {
   private skipped = 0;
   private ttsFailed = 0;
   private upstream429 = 0;
+  /** Speech characters per second at pace 1.0, learned from this session's streamed audio. */
+  private charsPerSec: number;
+  private clientStats: ClientStats | undefined;
 
   private userId = '';
   private stt: SttConnection | undefined;
@@ -164,6 +182,12 @@ export class Session {
     this.done = new Promise((r) => (this.resolveDone = r));
     this.timers = { ...DEFAULT_TIMERS, ...deps.timers };
     this.now = deps.now ?? (() => new Date());
+    this.segmenter = new Segmenter({
+      clauseMinChars: deps.config.segmentClauseMinChars,
+      maxWaitMs: deps.config.segmentMaxWaitMs,
+      now: () => this.nowMs(),
+    });
+    this.charsPerSec = deps.config.ttsCharsPerSec;
     this.openSttFn = deps.openStt ?? ((p, h) => sarvam.openStt(deps.config, p, h));
     this.translateFn = deps.translate ?? ((t, s, g, a, st) => sarvam.translate(deps.config, t, s, g, a, st));
     this.synthesizeFn = deps.synthesize ?? ((t, l, a, o) => sarvam.synthesize(deps.config, t, l, a, o));
@@ -195,6 +219,8 @@ export class Session {
   }
 
   private onClientMessage(data: Buffer, isBinary: boolean): void {
+    // the player's counters are kept for the session_end line, even while that is being written
+    if (this.authed && !isBinary) return this.onClientText(data);
     if (this.shuttingDown) return;
     if (!this.authed) {
       if (this.authTimer === undefined) return; // auth already in progress
@@ -202,8 +228,20 @@ export class Session {
       void this.handleAuth(data.toString());
       return;
     }
-    if (!isBinary) return;
     this.onAudio(data);
+  }
+
+  /** Text after auth: only `client_stats` is read; anything else, or a malformed one, is ignored. */
+  private onClientText(data: Buffer): void {
+    if (data.length > MAX_CLIENT_TEXT) return;
+    let msg: unknown;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
+    const stats = parseClientStats(msg);
+    if (stats) this.clientStats = stats;
   }
 
   private onAudio(frame: Buffer): void {
@@ -309,6 +347,9 @@ export class Session {
 
   private async limitTick(): Promise<void> {
     if (this.shuttingDown) return;
+    // words pending too long are cut even when no new partial comes
+    this.cut(() => this.segmenter.tickPieces());
+    this.updateCarryTimer();
     const elapsed = (this.now().getTime() - this.startedAt) / 1000;
     if (elapsed >= this.deps.config.maxSessionMinutes * 60) {
       return void this.shutdown('session_limit');
@@ -378,19 +419,19 @@ export class Session {
     if (this.shuttingDown) return;
     this.lang = lang;
     this.send({ type: 'partial', text, lang });
-    this.cut(() => this.segmenter.onPartial(idx, text));
+    this.cut(() => this.segmenter.partialPieces(idx, text));
     this.updateCarryTimer();
   }
 
   private onFinal(idx: number, text: string, lang: string): void {
     if (this.shuttingDown) return;
     this.lang = lang;
-    this.cut(() => this.segmenter.onFinal(idx, text));
+    this.cut(() => this.segmenter.finalPieces(idx, text));
     this.updateCarryTimer();
   }
 
   /** Runs the segmenter and emits what it cut, with `heardMs`: first heard word of the sentence until the cut. */
-  private cut(segment: () => string[]): void {
+  private cut(segment: () => Piece[]): void {
     const t = this.nowMs();
     this.heardSince ??= t;
     const sentences = segment();
@@ -414,13 +455,13 @@ export class Session {
     if (this.carryTimer !== undefined) return;
     this.carryTimer = setTimeout(() => {
       this.carryTimer = undefined;
-      if (!this.shuttingDown) this.cut(() => this.segmenter.flush());
+      if (!this.shuttingDown) this.cut(() => this.segmenter.flushPieces());
     }, this.timers.carryFlushMs);
   }
 
   /** Starts translating each sentence now; sends finals strictly in emission order. */
-  private emit(sentences: string[], heardMs: number): void {
-    for (const text of sentences) {
+  private emit(pieces: Piece[], heardMs: number): void {
+    for (const { text, part } of pieces) {
       const id = this.nextId++;
       const lang = this.lang;
       const target = this.params.target;
@@ -430,6 +471,7 @@ export class Session {
         this.send({
           type: 'final',
           id,
+          part,
           source: { text, lang },
           translated: r.text === null ? null : { text: r.text, lang: target },
           translateMs: r.ms,
@@ -439,7 +481,11 @@ export class Session {
         const shown = r.text ?? (target === 'en-IN' && !r.failed ? text : null);
         const timing: Timing = { id, heardMs, translateMs: r.ms };
         // a sentence with speech gets its timing after the speech; one without, after its final
-        if (shown === null || !this.queueSpeech(id, shown, timing)) this.sendTiming(timing);
+        if (shown === null || !this.queueSpeech(id, shown, timing)) {
+          // a streaming player learns at once that this id gets no speech, so nothing waits for it
+          if (this.voiceStream) this.send({ type: 'audio_end', id, error: 'none' });
+          this.sendTiming(timing);
+        }
       });
     }
   }
@@ -473,10 +519,24 @@ export class Session {
       if (job.state !== 'waiting') continue;
       job.state = 'inflight';
       this.ttsInflight++;
-      // the pace follows the backlog left behind at the moment the request is sent
-      const pace = paceFor(this.deps.config.ttsPace, this.ttsJobs.filter((j) => j.state === 'waiting').length);
+      // the pace fits the speech to the speaker's time, then follows the backlog left behind when it is sent
+      const cfg = this.deps.config;
+      const pace = speechPace({
+        base: cfg.ttsPace,
+        max: cfg.ttsPaceMax,
+        chars: this.ttsText(job).length,
+        sourceMs: job.timing.heardMs,
+        charsPerSec: this.charsPerSec,
+        waiting: this.ttsJobs.filter((j) => j.state === 'waiting').length,
+      });
+      job.timing = { ...job.timing, pace };
       void (this.voiceStream ? this.runStream(job, pace) : this.runClip(job, pace));
     }
+  }
+
+  /** The text a speech request is made of (cut to the model's limit, as the request itself does). */
+  private ttsText(job: TtsJob): string {
+    return sarvam.cutAtWhitespace(job.text, this.deps.config.ttsMaxChars);
   }
 
   /** Round 1: one whole clip per sentence, sent as one `audio` message in id order. */
@@ -521,6 +581,7 @@ export class Session {
     let odd: number | undefined; // a trailing odd byte, carried to this sentence's next frame
     let failed = false;
     let cutOff = false;
+    let pcmBytes = 0;
     this.send({ type: 'audio_start', id, sampleRate: this.deps.config.ttsStreamSampleRate });
     try {
       await this.synthesizeStreamFn(job.text, code, {
@@ -538,6 +599,7 @@ export class Session {
             ctl.abort();
             return;
           }
+          pcmBytes += pcm.length;
           odd = this.sendPcm(id, pcm, odd);
         },
         totalTimeoutMs: this.timers.ttsTotalTimeoutMs,
@@ -556,9 +618,13 @@ export class Session {
       this.deps.log('tts_failed', { user: this.userId, target: this.params.target });
     }
     this.send(failed ? { type: 'audio_end', id, error: 'tts_failed' } : { type: 'audio_end', id });
+    const rate = this.deps.config.ttsStreamSampleRate;
+    // only a complete synthesis shows how long the text really takes to say
+    if (!failed) this.charsPerSec = learnCharsPerSec(this.charsPerSec, this.ttsText(job).length, pcmBytes, rate, pace);
     const end = this.nowMs();
     this.sendTiming({
       ...job.timing,
+      audioMs: Math.round((Math.floor(pcmBytes / 2) / rate) * 1000),
       ...(firstAt === undefined ? {} : { ttsFirstMs: Math.max(0, firstAt - sentAt) }),
       ttsTotalMs: Math.max(0, end - sentAt),
     });
@@ -681,7 +747,7 @@ export class Session {
       if (this.startedAt > 0) {
         // shuttingDown only blocks new input; the last sentence is still translated if the client is open.
         if (this.ws.readyState === this.ws.OPEN) {
-          this.cut(() => this.segmenter.flush());
+          this.cut(() => this.segmenter.flushPieces());
           await this.outChain; // client gone: nobody to send to, so do not wait on translations
         }
         const finalWrite = this.writeUsage(true);
@@ -701,6 +767,15 @@ export class Session {
           skipped: this.skipped,
           ttsFailed: this.ttsFailed,
           upstream429: this.upstream429,
+          ...(this.clientStats
+            ? {
+                clientReceived: this.clientStats.received,
+                clientStarted: this.clientStats.started,
+                clientFinished: this.clientStats.finished,
+                clientDropped: this.clientStats.dropped,
+                clientQueuedMs: this.clientStats.queuedMs,
+              }
+            : {}),
           reason: errorCode ?? 'closed',
         });
       }
@@ -723,6 +798,57 @@ const round = (n: number): number => Math.round(n * 1000) / 1000;
 export function paceFor(base: number, waiting: number): number {
   const factor = waiting <= 0 ? 1 : waiting === 1 ? 1.1 : 1.2;
   return Math.min(2, Math.round(base * factor * 100) / 100);
+}
+
+/** Shortest speaker time a piece's voice is fitted to, so a piece cut quickly is not rushed. */
+const MIN_SOURCE_MS = 1_500;
+/** Weight of the newest sample in the learned characters per second, and the range it is kept in. */
+const CPS_WEIGHT = 0.3;
+const MIN_CPS = 5;
+const MAX_CPS = 40;
+
+/**
+ * Fits the voice to the speaker's time: the estimated length (`chars / charsPerSec`) over the time the piece took to
+ * say (at least 1.5 s), kept within `base`-`max`; then the backlog factor of `paceFor` on top, still at most `max`.
+ */
+export function speechPace(o: {
+  base: number;
+  max: number;
+  chars: number;
+  sourceMs: number;
+  charsPerSec: number;
+  waiting: number;
+}): number {
+  const estimateMs = (o.chars / o.charsPerSec) * 1000;
+  const fit = Math.min(o.max, Math.max(o.base, estimateMs / Math.max(o.sourceMs, MIN_SOURCE_MS)));
+  return Math.min(o.max, paceFor(fit, o.waiting));
+}
+
+/**
+ * Moving average (weight 0.3) of characters per second at pace 1.0 after a finished synthesis of `chars` characters:
+ * 16-bit mono PCM bytes at `sampleRate`, made at `pace`. Kept within 5-40; no audio leaves it unchanged.
+ */
+export function learnCharsPerSec(cps: number, chars: number, pcmBytes: number, sampleRate: number, pace: number): number {
+  const seconds = Math.floor(pcmBytes / 2) / sampleRate;
+  if (seconds <= 0 || chars <= 0 || pace <= 0) return cps;
+  const sample = chars / (seconds * pace);
+  return Math.min(MAX_CPS, Math.max(MIN_CPS, (1 - CPS_WEIGHT) * cps + CPS_WEIGHT * sample));
+}
+
+const MAX_STAT = 1e9;
+
+/** A client's `client_stats`: five finite, non-negative numbers under `voice`; anything else gives null. */
+export function parseClientStats(msg: unknown): ClientStats | null {
+  if (typeof msg !== 'object' || msg === null || (msg as { type?: unknown }).type !== 'client_stats') return null;
+  const v = (msg as { voice?: unknown }).voice;
+  if (typeof v !== 'object' || v === null) return null;
+  const out: Partial<ClientStats> = {};
+  for (const k of ['received', 'started', 'finished', 'dropped', 'queuedMs'] as const) {
+    const n = (v as Record<string, unknown>)[k];
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > MAX_STAT) return null;
+    out[k] = Math.round(n);
+  }
+  return out as ClientStats;
 }
 
 /** Nearest-rank p50 and p95 in ms, as `<name>P50Ms` and `<name>P95Ms`; nothing when there are no samples. */
