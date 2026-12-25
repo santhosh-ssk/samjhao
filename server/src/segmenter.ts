@@ -1,5 +1,7 @@
 const END_MARKS = /[.?!।]$/;
 const BOUNDARY = /[.?!।](?=\s+\S)/g;
+/** A clause mark (`,` `;` `:` or a dash) followed by whitespace and at least one more word. */
+const CLAUSE_MARK = /(?:[,;:—–]|\s-)(?=\s+[\p{L}\p{N}])/gu;
 const MIN_PARTIAL_PIECE = 20;
 const REPEAT_LIMIT = 25;
 const CARRY_LIMIT = 40;
@@ -9,6 +11,31 @@ const WORD = /[\p{L}\p{N}'’-]+/gu;
 const MAX_ALIGN_DISTANCE = 40;
 const SKIP_LEAD = /[\s,.;:?!।]/;
 const HAS_WORD = /[\p{L}\p{N}]/u;
+/** Words a clause cut needs at least. */
+const CLAUSE_MIN_WORDS = 4;
+/** Pending words the wait limit needs before it cuts, and the newest words it leaves for the service to revise. */
+const WAIT_MIN_WORDS = 8;
+const WAIT_KEEP_WORDS = 2;
+
+export const DEFAULT_CLAUSE_MIN_CHARS = 45;
+export const DEFAULT_MAX_WAIT_MS = 6_000;
+
+/** `sentence`: ends at an end mark or with the utterance; `clause`: cut inside a sentence. */
+export type Part = 'clause' | 'sentence';
+
+export interface Piece {
+  text: string;
+  part: Part;
+}
+
+export interface SegmenterOptions {
+  /** Shortest piece cut at a clause mark; 0 switches clause cutting off (round 2 behaviour). */
+  clauseMinChars?: number;
+  /** Un-emitted words pending longer than this are cut, leaving the newest two; 0 switches the wait limit off. */
+  maxWaitMs?: number;
+  /** Clock in ms (tests move it by hand). */
+  now?: () => number;
+}
 
 interface Word {
   text: string;
@@ -19,6 +46,9 @@ function words(s: string): Word[] {
   return [...s.matchAll(WORD)].map((m) => ({ text: m[0].toLowerCase(), end: m.index + m[0].length }));
 }
 
+/** Words with a letter or digit (a lone ` - ` is not a word). */
+const realWords = (s: string): Word[] => words(s).filter((w) => HAS_WORD.test(w.text));
+
 /** Cuts a stream of cumulative transcripts into sentences ready to translate. Pure, no I/O. */
 export class Segmenter {
   private readonly prefixes = new Map<number, string>();
@@ -26,11 +56,36 @@ export class Segmenter {
   private carried = '';
   /** The latest partial has words after the last cut. */
   private partialLeft = false;
+  private readonly clauseMinChars: number;
+  private readonly maxWaitMs: number;
+  private readonly now: () => number;
+  /** The latest partial of the current utterance, for the wait limit's check on a timer tick. */
+  private latest: { idx: number; text: string } | undefined;
+  /** When the first un-emitted word of the current utterance was heard. */
+  private pendingSince: number | undefined;
+
+  constructor(opts: SegmenterOptions = {}) {
+    this.clauseMinChars = opts.clauseMinChars ?? DEFAULT_CLAUSE_MIN_CHARS;
+    this.maxWaitMs = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
+    this.now = opts.now ?? Date.now;
+  }
 
   onPartial(utteranceIdx: number, text: string): string[] {
+    return texts(this.partialPieces(utteranceIdx, text));
+  }
+
+  partialPieces(utteranceIdx: number, text: string): Piece[] {
+    if (this.latest !== undefined && this.latest.idx !== utteranceIdx) this.pendingSince = undefined;
+    this.latest = { idx: utteranceIdx, text };
     const out = this.partial(utteranceIdx, text);
     this.partialLeft = HAS_WORD.test(text.slice((this.prefixes.get(utteranceIdx) ?? '').length));
     return out;
+  }
+
+  /** The session's timer tick: applies the wait limit to the latest partial. */
+  tickPieces(): Piece[] {
+    if (this.maxWaitMs <= 0 || this.latest === undefined) return [];
+    return this.partialPieces(this.latest.idx, this.latest.text);
   }
 
   /** Words were heard that are in no sentence yet (a partial's tail or a carried fragment). */
@@ -38,30 +93,77 @@ export class Segmenter {
     return this.partialLeft || this.carried !== '';
   }
 
-  private partial(utteranceIdx: number, text: string): string[] {
+  private get clauseOn(): boolean {
+    return this.clauseMinChars > 0;
+  }
+
+  private partial(utteranceIdx: number, text: string): Piece[] {
     const offset = this.start(utteranceIdx, text);
     const tail = text.slice(offset);
+    const now = this.now();
+    if (!HAS_WORD.test(tail)) this.pendingSince = undefined;
+    else this.pendingSince ??= now;
+
     let end = -1;
     for (const m of tail.matchAll(BOUNDARY)) end = m.index + 1;
-    if (end < 0) return this.cutLongTail(utteranceIdx, text, offset, tail);
-    const piece = this.withCarried(tail.slice(0, end).trim());
-    if (piece.length < MIN_PARTIAL_PIECE) {
+    let cut: { at: number; part: Part } | null = null;
+    if (end >= 0) {
+      if (this.withCarried(tail.slice(0, end).trim()).length >= MIN_PARTIAL_PIECE) cut = { at: end, part: 'sentence' };
+      // too short alone: emitted with the following text at its first clause mark (or, later, sentence boundary)
+      else if (this.clauseOn) cut = this.clauseCut(tail, end, 'first');
+    } else {
+      if (this.clauseOn) cut = this.clauseCut(tail, 0, 'last');
+      cut ??= this.longTailCut(tail);
+    }
+    cut ??= this.waitCut(tail, now);
+    if (cut === null) {
       this.prefixes.set(utteranceIdx, text.slice(0, offset));
       return [];
     }
-    this.prefixes.set(utteranceIdx, text.slice(0, offset + end));
-    return [this.emit(piece)];
+    this.prefixes.set(utteranceIdx, text.slice(0, offset + cut.at));
+    this.pendingSince = HAS_WORD.test(tail.slice(cut.at)) ? now : undefined;
+    const piece = tail.slice(0, cut.at).trim();
+    return piece === '' ? [] : [this.emit(this.withCarried(piece), cut.part)];
+  }
+
+  /** The first (or last) clause mark at or after `from` whose piece is long enough. */
+  private clauseCut(tail: string, from: number, which: 'first' | 'last'): { at: number; part: Part } | null {
+    let at = -1;
+    for (const m of tail.matchAll(CLAUSE_MARK)) {
+      if (m.index < from) continue;
+      const end = m.index + m[0].length;
+      const piece = this.withCarried(tail.slice(0, end).trim());
+      if (piece.length < this.clauseMinChars || realWords(piece).length < CLAUSE_MIN_WORDS) continue;
+      at = end;
+      if (which === 'first') break;
+    }
+    return at < 0 ? null : { at, part: 'clause' };
+  }
+
+  /** Words pending longer than `maxWaitMs`: cut at a word boundary, leaving the newest two words. */
+  private waitCut(tail: string, now: number): { at: number; part: Part } | null {
+    if (this.maxWaitMs <= 0 || this.pendingSince === undefined || now - this.pendingSince <= this.maxWaitMs) return null;
+    const ws = realWords(tail);
+    if (ws.length < WAIT_MIN_WORDS) return null;
+    const last = ws[ws.length - 1 - WAIT_KEEP_WORDS];
+    return last === undefined ? null : { at: last.end, part: 'clause' };
   }
 
   onFinal(utteranceIdx: number, text: string): string[] {
+    return texts(this.finalPieces(utteranceIdx, text));
+  }
+
+  finalPieces(utteranceIdx: number, text: string): Piece[] {
     const offset = this.start(utteranceIdx, text);
     this.prefixes.delete(utteranceIdx);
     this.partialLeft = false;
+    if (this.latest?.idx === utteranceIdx) this.latest = undefined;
+    this.pendingSince = undefined;
     const rest = text.slice(offset).trim();
     if (rest === '') return [];
     if (rest.length < REPEAT_LIMIT && this.lastEmitted.endsWith(rest)) return [];
-    if (END_MARKS.test(rest)) return [this.emit(this.withCarried(rest))];
-    if (rest.length >= CARRY_LIMIT) return [this.emit(this.withCarried(rest))];
+    if (END_MARKS.test(rest)) return [this.emit(this.withCarried(rest), 'sentence')];
+    if (rest.length >= CARRY_LIMIT) return [this.emit(this.withCarried(rest), 'sentence')];
     this.carried = this.withCarried(rest);
     return [];
   }
@@ -71,11 +173,8 @@ export class Segmenter {
   }
 
   // Bounds un-emitted text without a sentence boundary: cut at a comma, else at a word boundary.
-  private cutLongTail(utteranceIdx: number, text: string, offset: number, tail: string): string[] {
-    if (tail.length <= MAX_TAIL) {
-      this.prefixes.set(utteranceIdx, text.slice(0, offset));
-      return [];
-    }
+  private longTailCut(tail: string): { at: number; part: Part } | null {
+    if (tail.length <= MAX_TAIL) return null;
     let cut = -1;
     for (const m of tail.slice(0, MAX_TAIL).matchAll(/,(?=\s)/g)) cut = m.index + 1;
     if (cut < MIN_COMMA_PIECE) {
@@ -83,17 +182,19 @@ export class Segmenter {
       for (const m of tail.slice(0, MAX_TAIL + 1).matchAll(/\s/g)) cut = m.index;
       if (cut <= 0) cut = MAX_TAIL;
     }
-    const piece = tail.slice(0, cut).trim();
-    this.prefixes.set(utteranceIdx, text.slice(0, offset + cut));
-    return piece === '' ? [] : [this.emit(this.withCarried(piece))];
+    return { at: cut, part: 'clause' };
   }
 
   flush(): string[] {
+    return texts(this.flushPieces());
+  }
+
+  flushPieces(): Piece[] {
     if (this.carried === '') return [];
     const out = this.carried;
     this.carried = '';
     this.lastEmitted = out;
-    return [out];
+    return [{ text: out, part: 'sentence' }];
   }
 
   // Start of the un-emitted text in `text`, following the service's revisions of the emitted prefix.
@@ -102,8 +203,16 @@ export class Segmenter {
     let offset = this.locate(prefix, text);
     // Nothing emitted yet: keep the text as the service wrote it (a leading "..." stays).
     if (prefix === '') return offset;
-    while (offset < text.length && SKIP_LEAD.test(text.charAt(offset))) offset++;
+    while (offset < text.length && this.skipsLead(text, offset)) offset++;
     return offset;
+  }
+
+  /** Punctuation left at the start of the un-emitted text by a cut; with clause cutting, a dash too. */
+  private skipsLead(text: string, at: number): boolean {
+    const ch = text.charAt(at);
+    if (SKIP_LEAD.test(ch)) return true;
+    if (!this.clauseOn) return false;
+    return ch === '—' || ch === '–' || (ch === '-' && /\s/.test(text.charAt(at + 1)));
   }
 
   private locate(prefix: string, text: string): number {
@@ -130,9 +239,11 @@ export class Segmenter {
     return this.carried === '' ? piece : `${this.carried} ${piece}`;
   }
 
-  private emit(piece: string): string {
+  private emit(text: string, part: Part): Piece {
     this.carried = '';
-    this.lastEmitted = piece;
-    return piece;
+    this.lastEmitted = text;
+    return { text, part };
   }
 }
+
+const texts = (pieces: Piece[]): string[] => pieces.map((p) => p.text);
