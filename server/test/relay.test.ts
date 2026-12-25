@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import WebSocket, { WebSocketServer } from 'ws';
 import { loadConfig } from '../src/config.js';
 import { startRelay } from '../src/index.js';
-import { MemoryUsageStore } from '../src/usage.js';
+import { Session } from '../src/session.js';
+import { Limits, MemoryUsageStore } from '../src/usage.js';
 
 const KEY = 'test-key-not-real';
 
@@ -241,5 +243,164 @@ test('relay: quota error, bad target, auth_unavailable', async () => {
   assert.deepEqual(await health.json(), { ok: true });
   assert.equal((await fetch(`http://127.0.0.1:${noAuth.port}/other`)).status, 404);
   await noAuth.close();
+  stt.close();
+});
+
+const sum = (a: number[]): number => a.reduce((x, y) => x + y, 0);
+
+function base(stt: FakeStt, extra: Record<string, string> = {}): ReturnType<typeof loadConfig> {
+  return loadConfig({ SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, AUTH_DISABLED: '1', PORT: '0', ...extra });
+}
+
+test('relay: an upgrade request for // does not crash the relay', async () => {
+  const stt = await fakeStt();
+  const relay = await startRelay({ config: base(stt), log: () => {} });
+  const reply = await new Promise<string>((resolve) => {
+    const sock = net.connect(relay.port, '127.0.0.1');
+    let got = '';
+    sock.on('data', (d) => (got += d.toString()));
+    sock.on('error', () => {});
+    sock.on('close', () => resolve(got));
+    sock.write(
+      'GET // HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+    );
+  });
+  assert.ok(reply === '' || reply.startsWith('HTTP/1.1 400'), reply);
+  assert.equal((await fetch(`http://127.0.0.1:${relay.port}/healthz`)).status, 200);
+  await relay.close();
+  stt.close();
+});
+
+test('relay: audio is capped to real time, empty frames are not forwarded, metering matches', async () => {
+  const stt = await fakeStt();
+  const logs: Array<Record<string, unknown>> = [];
+  const store = new MemoryUsageStore();
+  const relay = await startRelay({
+    config: base(stt),
+    store,
+    timers: fastTimers,
+    log: (event, fields) => logs.push({ event, ...fields }),
+  });
+  const c = connect(relay.port, 'target=hi-IN&source=en-IN');
+  await open(c.ws);
+  c.ws.send(JSON.stringify({ type: 'auth', devUser: 'burst' }));
+  await c.waitFor((m) => m['type'] === 'ready');
+  for (let i = 0; i < 5; i++) c.ws.send(Buffer.alloc(0), { binary: true });
+  for (let i = 0; i < 40; i++) c.ws.send(Buffer.alloc(16_000), { binary: true }); // 20 s in one burst
+  await new Promise((r) => setTimeout(r, 300));
+  c.ws.close();
+  await relay.close();
+  await new Promise((r) => setTimeout(r, 100));
+
+  const bytes = sum(stt.frames);
+  assert.ok(bytes > 0 && bytes <= 4 * 32_000, `forwarded ${bytes} bytes`);
+  assert.ok(!stt.frames.includes(0));
+  const used = await store.getUser('dev:burst');
+  assert.ok(Math.abs(used.sttSeconds - bytes / 32_000) < 1e-9);
+  const end = logs.find((l) => l['event'] === 'session_end');
+  assert.equal(end?.['droppedFrames'], 40 - stt.frames.length);
+  stt.close();
+});
+
+test('relay: quota ends the session at once, without waiting for the limit tick', async () => {
+  const stt = await fakeStt();
+  const relay = await startRelay({
+    config: base(stt, { USER_FREE_MINUTES: '0.034' }), // 2.04 s
+    timers: { ...fastTimers, limitCheckIntervalMs: 60_000 },
+    log: () => {},
+  });
+  const c = connect(relay.port, 'target=hi-IN&source=en-IN');
+  await open(c.ws);
+  c.ws.send(JSON.stringify({ type: 'auth' }));
+  await c.waitFor((m) => m['type'] === 'ready');
+  for (let i = 0; i < 6; i++) c.ws.send(Buffer.alloc(16_000), { binary: true });
+  const err = await c.waitFor((m) => m['type'] === 'error');
+  assert.equal(err['code'], 'quota');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(sum(stt.frames), 64_000);
+  await relay.close();
+  stt.close();
+});
+
+test('relay: a retry sent after the session ended is still metered', async () => {
+  const stt = await fakeStt();
+  const config = base(stt);
+  const store = new MemoryUsageStore();
+  const sessions: Session[] = [];
+  let retry: () => void = () => {};
+  const first = new Promise<void>((r) => (retry = r));
+  const translate = async (_t: string, _s: string, _g: string, onAttempt?: (n: number) => void): Promise<never> => {
+    onAttempt?.(5);
+    await first;
+    onAttempt?.(5); // second attempt, after the client has gone
+    throw new Error('x');
+  };
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => wss.once('listening', r));
+  wss.on('connection', (ws) => {
+    const deps = { config, limits: new Limits(store, config), log: () => {}, translate };
+    sessions.push(new Session(ws, { target: 'hi-IN', source: 'en-IN' }, deps));
+  });
+  stt.onFrames(1, (ws) => {
+    ws.send(JSON.stringify({ event: 'transcript.final', utterance_idx: 0, text: 'Hello there friend.', language: 'en-IN' }));
+  });
+  const ws = new WebSocket(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}/`);
+  await open(ws);
+  const ready = new Promise((r) => ws.on('message', (d) => JSON.parse(d.toString()).type === 'ready' && r(null)));
+  ws.send(JSON.stringify({ type: 'auth', devUser: 'late' }));
+  await ready;
+  ws.send(Buffer.alloc(3200), { binary: true });
+  await until(() => Promise.resolve(sessions[0]!['translatedChars'] === 5));
+  ws.close();
+  await sessions[0]!.done;
+  assert.equal((await store.getUser('dev:late')).translateChars, 5);
+  retry();
+  await until(async () => (await store.getUser('dev:late')).translateChars === 10);
+  wss.close();
+  stt.close();
+});
+
+test('relay: characters of a translation still in flight are metered when the client leaves', async () => {
+  const stt = await fakeStt();
+  let arrived: () => void = () => {};
+  const gotRequest = new Promise<void>((r) => (arrived = r));
+  const held: http.ServerResponse[] = [];
+  const trServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      held.push(res);
+      arrived();
+    });
+  });
+  await new Promise<void>((r) => trServer.listen(0, '127.0.0.1', r));
+  const config = base(stt, {
+    SARVAM_TRANSLATE_URL: `http://127.0.0.1:${(trServer.address() as AddressInfo).port}/translate`,
+  });
+  const store = new MemoryUsageStore();
+  const sessions: Session[] = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => wss.once('listening', r));
+  const limits = new Limits(store, config);
+  wss.on('connection', (ws) => {
+    sessions.push(new Session(ws, { target: 'hi-IN', source: 'en-IN' }, { config, limits, log: () => {} }));
+  });
+  stt.onFrames(1, (ws) => {
+    ws.send(JSON.stringify({ event: 'transcript.final', utterance_idx: 0, text: 'Hello there friend.', language: 'en-IN' }));
+  });
+
+  const ws = new WebSocket(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}/`);
+  await open(ws);
+  const ready = new Promise((r) => ws.on('message', (d) => JSON.parse(d.toString()).type === 'ready' && r(null)));
+  ws.send(JSON.stringify({ type: 'auth', devUser: 'inflight' }));
+  await ready;
+  ws.send(Buffer.alloc(3200), { binary: true });
+  await gotRequest;
+  ws.close();
+  await sessions[0]!.done;
+  assert.equal((await store.getUser('dev:inflight')).translateChars, 'Hello there friend.'.length);
+  held.forEach((h) => h.destroy());
+  wss.close();
+  trServer.close();
   stt.close();
 });

@@ -32,11 +32,18 @@ export interface SessionDeps {
   timers?: Partial<SessionTimers>;
   now?: () => Date;
   openStt?: (params: SttParams, handlers: SttHandlers) => SttConnection;
-  translate?: (text: string, source: string, target: string) => Promise<TranslateResult>;
+  translate?: (
+    text: string,
+    source: string,
+    target: string,
+    onAttempt?: (chars: number) => void,
+  ) => Promise<TranslateResult>;
 }
 
 const MAX_FRAME_BYTES = 16_000;
 const BYTES_PER_SECOND = 32_000;
+const AUDIO_BURST_SECONDS = 3;
+const MAX_STT_BUFFER_BYTES = 1_000_000;
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
 
 export class Session {
@@ -57,6 +64,9 @@ export class Session {
   private holdsSlot = false;
   private shuttingDown = false;
   private startedAt = 0;
+  private usageClosed = false;
+  private readyAt = 0;
+  private quotaEndBytes = Infinity;
 
   private authTimer: NodeJS.Timeout | undefined;
   private meterTimer: NodeJS.Timeout | undefined;
@@ -84,7 +94,7 @@ export class Session {
     this.timers = { ...DEFAULT_TIMERS, ...deps.timers };
     this.now = deps.now ?? (() => new Date());
     this.openSttFn = deps.openStt ?? ((p, h) => sarvam.openStt(deps.config, p, h));
-    this.translateFn = deps.translate ?? ((t, s, g) => sarvam.translate(deps.config, t, s, g));
+    this.translateFn = deps.translate ?? ((t, s, g, a) => sarvam.translate(deps.config, t, s, g, a));
     this.lang = params.source;
 
     ws.on('message', (data, isBinary) => this.onClientMessage(data as Buffer, isBinary));
@@ -122,8 +132,22 @@ export class Session {
 
   private onAudio(frame: Buffer): void {
     if (!this.sttOpen || !this.stt) return;
+    if (frame.length === 0) return;
     if (frame.length > MAX_FRAME_BYTES) {
       this.droppedFrames++;
+      return;
+    }
+    const elapsed = (this.now().getTime() - this.readyAt) / 1000;
+    if (this.forwardedBytes + frame.length > (elapsed + AUDIO_BURST_SECONDS) * BYTES_PER_SECOND) {
+      this.droppedFrames++;
+      return;
+    }
+    if (this.forwardedBytes + frame.length > this.quotaEndBytes) {
+      void this.shutdown('quota');
+      return;
+    }
+    if (this.stt.bufferedAmount() > MAX_STT_BUFFER_BYTES) {
+      void this.shutdown('stt_unavailable');
       return;
     }
     this.forwardedBytes += frame.length;
@@ -171,6 +195,8 @@ export class Session {
         if (this.shuttingDown) return;
         this.sttOpen = true;
         this.startedAt = this.now().getTime();
+        this.readyAt = this.startedAt;
+        this.quotaEndBytes = this.forwardedBytes + remainingSeconds * BYTES_PER_SECOND;
         this.startTimers();
         this.send({ type: 'ready', userId: this.userId, remainingSeconds });
         this.deps.log('session_start', { user: this.userId, target: this.params.target });
@@ -206,8 +232,10 @@ export class Session {
       return void this.shutdown('session_limit');
     }
     try {
+      const forwardedNow = this.forwardedBytes;
       const unwritten = this.currentSeconds() - this.writtenSeconds;
       const remaining = (await this.deps.limits.remainingSeconds(this.userId)) - unwritten;
+      this.quotaEndBytes = forwardedNow + remaining * BYTES_PER_SECOND;
       if (remaining <= 0) void this.shutdown('quota');
     } catch {
       /* transient store failure: re-check on the next tick */
@@ -318,13 +346,18 @@ export class Session {
     if (target === 'en-IN' || toTranslateCode(target) === toTranslateCode(lang)) return { text: null, ms: 0, failed: false };
     const t0 = Date.now();
     try {
-      const r = await this.translateFn(text, lang, target);
-      this.translatedChars += r.chars;
+      // metered when sent (each attempt), so in-flight and retried calls count even if the client leaves
+      const r = await this.translateFn(text, lang, target, (chars) => this.meterChars(chars));
       return { text: r.text, ms: Date.now() - t0, failed: false };
     } catch {
       this.deps.log('translate_failed', { user: this.userId, target });
       return { text: null, ms: Date.now() - t0, failed: true };
     }
+  }
+
+  private meterChars(chars: number): void {
+    this.translatedChars += chars;
+    if (this.usageClosed) void this.writeUsage(false);
   }
 
   private send(msg: Record<string, unknown>): void {
@@ -355,7 +388,9 @@ export class Session {
           this.emit(this.segmenter.flush());
           await this.outChain; // client gone: nobody to send to, so do not wait on translations
         }
-        await this.writeUsage(true);
+        const finalWrite = this.writeUsage(true);
+        this.usageClosed = true; // a retry sent after this point writes its own delta
+        await finalWrite;
         this.deps.log('session_end', {
           user: this.userId,
           target: this.params.target,

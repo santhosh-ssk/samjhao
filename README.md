@@ -70,7 +70,9 @@ Client to relay:
 1. Text JSON `{"type":"auth","devUser":"name"}` within 5 seconds (else `auth_timeout`). With `AUTH_DISABLED=1`
    the user is `dev:<devUser>` (letters, digits, `-`, `_`, max 40; default `anonymous`); otherwise `auth_unavailable`.
 2. Binary frames of mono 16-bit little-endian PCM at 16 kHz, about 100 ms (3,200 bytes) each, sent after `ready`.
-   Frames over 16,000 bytes are dropped.
+   Frames over 16,000 bytes are dropped and empty frames are ignored. Audio is capped to real time: after `ready`,
+   at most the elapsed time plus a 3-second burst is forwarded, and frames beyond that are dropped (counted, not
+   metered). A frame that would pass the user's allowance ends the session with `quota` at once.
 
 Relay to client (text JSON):
 
@@ -89,6 +91,9 @@ continues. Text without a sentence boundary is cut after 240 characters, at the 
 
 Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.
+
+Translated characters are metered when sent, including retries, so a translation still in flight when the client
+leaves is already counted.
 
 Logs are single-line JSON on stdout (user id, target, seconds, rupees); never audio, transcript text or the key.
 `SIGTERM` closes all sessions (usage written) and exits.

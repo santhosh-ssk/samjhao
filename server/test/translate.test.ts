@@ -66,6 +66,18 @@ test('translate retries once on 5xx, then throws with status and capped body', a
   g.close();
 });
 
+test('translate reports every attempt, retries included, before sending', async () => {
+  const f = await fake([500, 200]);
+  const c = loadConfig({ SARVAM_API_KEY: 'k', SARVAM_TRANSLATE_URL: f.url });
+  const calls: Array<[number, number]> = [];
+  await translate(c, 'hello', 'en-IN', 'hi-IN', (n) => calls.push([n, f.seen.length]));
+  assert.deepEqual(calls, [
+    [5, 0],
+    [5, 1],
+  ]);
+  f.close();
+});
+
 test('translate does not retry on 4xx', async () => {
   const f = await fake([400]);
   const c = loadConfig({ SARVAM_API_KEY: 'k', SARVAM_TRANSLATE_URL: f.url });

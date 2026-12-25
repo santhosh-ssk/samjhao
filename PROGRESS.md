@@ -14,6 +14,11 @@ Added:
   un-emitted text without a sentence boundary is cut after 240 characters.
 - Segmenter pieces are aligned by words after the speech service revises its text (the emitted prefix is stored, not
   just an offset), so a piece no longer starts early or mid-word.
+- Review fix: a malformed upgrade path (such as `//`) no longer crashes the relay; it gets a 400 and the socket
+  has an error listener.
+- Review fix: audio is capped to real time (3 s burst), empty frames are dropped, the allowance is checked per
+  frame (`quota` at once), and a full upstream buffer ends the session.
+- Review fix: translated characters are metered when each attempt is sent (retries count), not after the response.
 
 Next:
 - Chrome extension (`extension/`): tab audio capture, subtitle overlay.
