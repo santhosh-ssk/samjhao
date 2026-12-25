@@ -155,6 +155,8 @@ async function run(opts: {
       TTS_URL: opts.tts.url,
       AUTH_DISABLED: '1',
       PORT: '0',
+      // round 1's whole-clip messages; streamed speech is tested in voice-stream.test.ts
+      TTS_STREAMING: '0',
       ...(opts.env ?? ttsTestEnv),
     }),
   );
@@ -226,6 +228,15 @@ test('audio follows its final, arrives in id order even when the first synthesis
   for (const id of [0, 1, 2]) assert.ok(seq.indexOf(`final${id}`) < seq.indexOf(`audio${id}`), `final${id} first`);
   const a0 = r.c.msgs.find((m) => m['type'] === 'audio' && m['id'] === 0)!;
   assert.deepEqual(a0, { type: 'audio', id: 0, mime: 'audio/mpeg', data: AUDIO });
+  // TTS_STREAMING=0: round 1's messages only (connect() would throw on a binary frame)
+  assert.equal(r.c.msgs.find((m) => m['type'] === 'ready')!['voiceStream'], false);
+  assert.equal(r.c.msgs.some((m) => String(m['type']).startsWith('audio_')), false);
+  // each audio message is followed by that sentence's timing
+  for (const id of [0, 1, 2]) {
+    const ai = r.c.msgs.findIndex((m) => m['type'] === 'audio' && m['id'] === id);
+    const ti = r.c.msgs.findIndex((m) => m['type'] === 'timing' && m['id'] === id);
+    assert.ok(ai >= 0 && ti > ai, `timing${id} after audio${id}`);
+  }
 
   // the speech is made from the translated text, in the target language
   const b = tts.bodies.find((x) => String(x['text']).includes('number 0'))!;

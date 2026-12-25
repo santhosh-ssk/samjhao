@@ -8,6 +8,7 @@ const MIN_COMMA_PIECE = 60;
 const WORD = /[\p{L}\p{N}'’-]+/gu;
 const MAX_ALIGN_DISTANCE = 40;
 const SKIP_LEAD = /[\s,.;:?!।]/;
+const HAS_WORD = /[\p{L}\p{N}]/u;
 
 interface Word {
   text: string;
@@ -23,8 +24,21 @@ export class Segmenter {
   private readonly prefixes = new Map<number, string>();
   private lastEmitted = '';
   private carried = '';
+  /** The latest partial has words after the last cut. */
+  private partialLeft = false;
 
   onPartial(utteranceIdx: number, text: string): string[] {
+    const out = this.partial(utteranceIdx, text);
+    this.partialLeft = HAS_WORD.test(text.slice((this.prefixes.get(utteranceIdx) ?? '').length));
+    return out;
+  }
+
+  /** Words were heard that are in no sentence yet (a partial's tail or a carried fragment). */
+  hasPending(): boolean {
+    return this.partialLeft || this.carried !== '';
+  }
+
+  private partial(utteranceIdx: number, text: string): string[] {
     const offset = this.start(utteranceIdx, text);
     const tail = text.slice(offset);
     let end = -1;
@@ -42,6 +56,7 @@ export class Segmenter {
   onFinal(utteranceIdx: number, text: string): string[] {
     const offset = this.start(utteranceIdx, text);
     this.prefixes.delete(utteranceIdx);
+    this.partialLeft = false;
     const rest = text.slice(offset).trim();
     if (rest === '') return [];
     if (rest.length < REPEAT_LIMIT && this.lastEmitted.endsWith(rest)) return [];

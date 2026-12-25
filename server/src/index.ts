@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { Session } from './session.js';
+import type { TimerApi } from './sarvam.js';
 import type { LogFn, SessionTimers } from './session.js';
 import { Limits, MemoryUsageStore } from './usage.js';
 import type { UsageStore } from './usage.js';
@@ -13,6 +14,8 @@ export interface RelayOptions {
   config: Config;
   store?: UsageStore;
   timers?: Partial<SessionTimers>;
+  /** Timers of the streamed-speech timeouts (tests move this clock by hand). */
+  ttsTimers?: TimerApi;
   log?: LogFn;
 }
 
@@ -60,7 +63,13 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
           const target = url.searchParams.get('target') ?? '';
           const source = url.searchParams.get('source') || 'auto';
           const voice = url.searchParams.get('voice') === '1';
-          const session = new Session(ws, { target, source, voice }, { config, limits, log, timers: opts.timers });
+          const session = new Session(ws, { target, source, voice }, {
+            config,
+            limits,
+            log,
+            timers: opts.timers,
+            ...(opts.ttsTimers ? { ttsTimers: opts.ttsTimers } : {}),
+          });
           sessions.add(session);
           void session.done.then(() => sessions.delete(session));
         } catch {

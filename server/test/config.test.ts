@@ -88,10 +88,31 @@ test('invalid speech numbers fail start-up naming the variable', () => {
     ['TTS_PACE', 'fast'],
     ['TTS_INR_PER_1K', '-1'],
     ['TTS_CODEC', 'flac'],
+    ['TTS_STREAMING', 'yes'],
+    ['TTS_STREAM_SAMPLE_RATE', '44100'],
+    ['TTS_STREAM_SAMPLE_RATE', 'x'],
+    ['STT_SILENCE_MS', '199'],
+    ['STT_SILENCE_MS', '2001'],
+    ['STT_SILENCE_MS', '500.5'],
+    ['STT_SILENCE_MS', 'x'],
   ] as const) {
     assert.throws(() => loadConfig(testEnv({ ...ttsTestEnv, [name]: value })), new RegExp(name), `${name}=${value}`);
     assert.throws(() => loadConfig(testEnv({ [name]: value })), new RegExp(name), `${name}=${value} with voice off`);
   }
+});
+
+test('streamed speech settings: defaults and accepted values', () => {
+  const c = loadConfig(testEnv(ttsTestEnv));
+  assert.equal(c.ttsStreaming, true);
+  assert.equal(c.ttsStreamUrl, 'https://api.sarvam.ai/text-to-speech/stream');
+  assert.equal(c.ttsStreamSampleRate, 24000);
+  assert.equal(c.sttSilenceMs, undefined);
+  assert.equal(loadConfig(testEnv({ ...ttsTestEnv, TTS_STREAMING: '0' })).ttsStreaming, false);
+  for (const rate of [8000, 16000, 22050, 24000]) {
+    assert.equal(loadConfig(testEnv({ TTS_STREAM_SAMPLE_RATE: String(rate) })).ttsStreamSampleRate, rate);
+  }
+  assert.equal(loadConfig(testEnv({ STT_SILENCE_MS: '200' })).sttSilenceMs, 200);
+  assert.equal(loadConfig(testEnv({ STT_SILENCE_MS: '2000' })).sttSilenceMs, 2000);
 });
 
 test('language sets and model choice', () => {

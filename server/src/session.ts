@@ -3,7 +3,17 @@ import type { Config } from './config.js';
 import { ALL_LANGS, toTranslateCode } from './languages.js';
 import { Segmenter } from './segmenter.js';
 import * as sarvam from './sarvam.js';
-import type { SttConnection, SttHandlers, SttParams, SynthesizeResult, TranslateResult } from './sarvam.js';
+import type {
+  StreamOptions,
+  StreamResult,
+  SttConnection,
+  SttHandlers,
+  SttParams,
+  SynthesizeOptions,
+  SynthesizeResult,
+  TimerApi,
+  TranslateResult,
+} from './sarvam.js';
 import { costInr, isoDay } from './usage.js';
 import type { Limits } from './usage.js';
 
@@ -13,6 +23,9 @@ export interface SessionTimers {
   limitCheckIntervalMs: number;
   carryFlushMs: number;
   sttConnectTimeoutMs: number;
+  /** Streamed speech: whole request, and without any byte. */
+  ttsTotalTimeoutMs: number;
+  ttsIdleTimeoutMs: number;
 }
 
 export const DEFAULT_TIMERS: SessionTimers = {
@@ -21,6 +34,8 @@ export const DEFAULT_TIMERS: SessionTimers = {
   limitCheckIntervalMs: 5_000,
   carryFlushMs: 2_500,
   sttConnectTimeoutMs: 10_000,
+  ttsTotalTimeoutMs: 20_000,
+  ttsIdleTimeoutMs: 8_000,
 };
 
 export type LogFn = (event: string, fields?: Record<string, string | number | boolean>) => void;
@@ -37,12 +52,17 @@ export interface SessionDeps {
     source: string,
     target: string,
     onAttempt?: (chars: number) => void,
+    onStatus?: (status: number) => void,
   ) => Promise<TranslateResult>;
   synthesize?: (
     text: string,
     languageCode: string,
     onAttempt?: (chars: number) => void,
+    opts?: SynthesizeOptions,
   ) => Promise<SynthesizeResult>;
+  synthesizeStream?: (text: string, languageCode: string, opts: StreamOptions) => Promise<StreamResult>;
+  /** Timers of the streamed-speech timeouts (tests move this clock by hand). */
+  ttsTimers?: TimerApi;
 }
 
 export interface SessionParams extends SttParams {
@@ -50,15 +70,29 @@ export interface SessionParams extends SttParams {
   voice?: boolean;
 }
 
+/** Per-sentence delays in ms on the relay's clock; the tts fields only when speech was requested. */
+interface Timing {
+  id: number;
+  heardMs: number;
+  translateMs: number;
+  ttsFirstMs?: number;
+  ttsTotalMs?: number;
+}
+
 interface TtsJob {
   id: number;
   text: string;
   state: 'waiting' | 'inflight' | 'done';
+  timing: Timing;
   msg?: Record<string, unknown>;
 }
 
 const MAX_TTS_INFLIGHT = 2;
 const MAX_TTS_WAITING = 3;
+/** Speech audio queued for the client but not yet written; beyond it the sentence is cut off as `tts_failed`. */
+const MAX_CLIENT_AUDIO_BUFFER = 2_000_000;
+/** Samples kept per stage for the session-end percentiles. */
+const MAX_STAGE_SAMPLES = 2_000;
 const MAX_FRAME_BYTES = 16_000;
 const BYTES_PER_SECOND = 32_000;
 const AUDIO_BURST_SECONDS = 3;
@@ -76,10 +110,21 @@ export class Session {
   private readonly openSttFn: NonNullable<SessionDeps['openStt']>;
   private readonly translateFn: NonNullable<SessionDeps['translate']>;
   private readonly synthesizeFn: NonNullable<SessionDeps['synthesize']>;
+  private readonly synthesizeStreamFn: NonNullable<SessionDeps['synthesizeStream']>;
   /** Voice was requested and the model and target language allow it. */
   private readonly voiceOn: boolean;
+  /** Voice is streamed (`audio_start`, binary frames, `audio_end`) rather than sent as whole clips. */
+  private readonly voiceStream: boolean;
   private ttsJobs: TtsJob[] = [];
   private ttsInflight = 0;
+  /** In-flight speech requests, aborted when the session ends. */
+  private readonly ttsAborts = new Set<AbortController>();
+  /** When the first word not yet in any sentence was heard. */
+  private heardSince: number | undefined;
+  private readonly stages = { heard: [] as number[], translate: [] as number[], ttsFirst: [] as number[], ttsTotal: [] as number[] };
+  private skipped = 0;
+  private ttsFailed = 0;
+  private upstream429 = 0;
 
   private userId = '';
   private stt: SttConnection | undefined;
@@ -120,10 +165,12 @@ export class Session {
     this.timers = { ...DEFAULT_TIMERS, ...deps.timers };
     this.now = deps.now ?? (() => new Date());
     this.openSttFn = deps.openStt ?? ((p, h) => sarvam.openStt(deps.config, p, h));
-    this.translateFn = deps.translate ?? ((t, s, g, a) => sarvam.translate(deps.config, t, s, g, a));
-    this.synthesizeFn = deps.synthesize ?? ((t, l, a) => sarvam.synthesize(deps.config, t, l, a));
+    this.translateFn = deps.translate ?? ((t, s, g, a, st) => sarvam.translate(deps.config, t, s, g, a, st));
+    this.synthesizeFn = deps.synthesize ?? ((t, l, a, o) => sarvam.synthesize(deps.config, t, l, a, o));
+    this.synthesizeStreamFn = deps.synthesizeStream ?? ((t, l, o) => sarvam.synthesizeStream(deps.config, t, l, o));
     this.voiceOn =
       params.voice === true && deps.config.ttsModel !== '' && deps.config.ttsLangs.has(toTranslateCode(params.target));
+    this.voiceStream = this.voiceOn && deps.config.ttsStreaming;
     this.lang = params.source;
 
     ws.on('message', (data, isBinary) => this.onClientMessage(data as Buffer, isBinary));
@@ -227,7 +274,13 @@ export class Session {
         this.readyAt = this.startedAt;
         this.quotaEndBytes = this.forwardedBytes + remainingSeconds * BYTES_PER_SECOND;
         this.startTimers();
-        this.send({ type: 'ready', userId: this.userId, remainingSeconds, voice: this.voiceOn });
+        this.send({
+          type: 'ready',
+          userId: this.userId,
+          remainingSeconds,
+          voice: this.voiceOn,
+          voiceStream: this.voiceStream,
+        });
         this.deps.log('session_start', { user: this.userId, target: this.params.target });
       },
       onPartial: (idx, text, lang) => this.onPartial(idx, text, lang),
@@ -325,15 +378,30 @@ export class Session {
     if (this.shuttingDown) return;
     this.lang = lang;
     this.send({ type: 'partial', text, lang });
-    this.emit(this.segmenter.onPartial(idx, text));
+    this.cut(() => this.segmenter.onPartial(idx, text));
     this.updateCarryTimer();
   }
 
   private onFinal(idx: number, text: string, lang: string): void {
     if (this.shuttingDown) return;
     this.lang = lang;
-    this.emit(this.segmenter.onFinal(idx, text));
+    this.cut(() => this.segmenter.onFinal(idx, text));
     this.updateCarryTimer();
+  }
+
+  /** Runs the segmenter and emits what it cut, with `heardMs`: first heard word of the sentence until the cut. */
+  private cut(segment: () => string[]): void {
+    const t = this.nowMs();
+    this.heardSince ??= t;
+    const sentences = segment();
+    const heardMs = Math.max(0, t - this.heardSince);
+    if (!this.segmenter.hasPending()) this.heardSince = undefined;
+    else if (sentences.length > 0) this.heardSince = t; // the words after the cut were heard by now at the latest
+    this.emit(sentences, heardMs);
+  }
+
+  private nowMs(): number {
+    return this.now().getTime();
   }
 
   /** The carried fragment has its own clock: new speech never restarts a running timer. */
@@ -346,12 +414,12 @@ export class Session {
     if (this.carryTimer !== undefined) return;
     this.carryTimer = setTimeout(() => {
       this.carryTimer = undefined;
-      if (!this.shuttingDown) this.emit(this.segmenter.flush());
+      if (!this.shuttingDown) this.cut(() => this.segmenter.flush());
     }, this.timers.carryFlushMs);
   }
 
   /** Starts translating each sentence now; sends finals strictly in emission order. */
-  private emit(sentences: string[]): void {
+  private emit(sentences: string[], heardMs: number): void {
     for (const text of sentences) {
       const id = this.nextId++;
       const lang = this.lang;
@@ -369,23 +437,33 @@ export class Session {
         });
         // speech is made from the text shown in the target language: the translation, or the source for en-IN
         const shown = r.text ?? (target === 'en-IN' && !r.failed ? text : null);
-        if (shown !== null) this.queueSpeech(id, shown);
+        const timing: Timing = { id, heardMs, translateMs: r.ms };
+        // a sentence with speech gets its timing after the speech; one without, after its final
+        if (shown === null || !this.queueSpeech(id, shown, timing)) this.sendTiming(timing);
       });
     }
   }
 
-  private queueSpeech(id: number, text: string): void {
-    if (!this.voiceOn || this.shuttingDown || text.trim() === '') return;
-    this.ttsJobs.push({ id, text, state: 'waiting' });
+  /** True when the sentence was queued for speech. */
+  private queueSpeech(id: number, text: string, timing: Timing): boolean {
+    if (!this.voiceOn || this.shuttingDown || text.trim() === '') return false;
+    this.ttsJobs.push({ id, text, state: 'waiting', timing });
     this.pumpSpeech();
     // staying live matters more than completeness: drop the oldest waiting sentence beyond the backlog
     const waiting = this.ttsJobs.filter((j) => j.state === 'waiting');
     while (waiting.length > MAX_TTS_WAITING) {
       const oldest = waiting.shift()!;
       oldest.state = 'done';
-      oldest.msg = { type: 'audio', id: oldest.id, error: 'skipped' };
+      this.skipped++;
+      if (this.voiceStream) {
+        this.send({ type: 'audio_end', id: oldest.id, error: 'skipped' });
+        this.sendTiming(oldest.timing);
+      } else {
+        oldest.msg = { type: 'audio', id: oldest.id, error: 'skipped' };
+      }
     }
     this.flushSpeech();
+    return true;
   }
 
   private pumpSpeech(): void {
@@ -395,32 +473,147 @@ export class Session {
       if (job.state !== 'waiting') continue;
       job.state = 'inflight';
       this.ttsInflight++;
-      void this.runSpeech(job);
+      // the pace follows the backlog left behind at the moment the request is sent
+      const pace = paceFor(this.deps.config.ttsPace, this.ttsJobs.filter((j) => j.state === 'waiting').length);
+      void (this.voiceStream ? this.runStream(job, pace) : this.runClip(job, pace));
     }
   }
 
-  private async runSpeech(job: TtsJob): Promise<void> {
+  /** Round 1: one whole clip per sentence, sent as one `audio` message in id order. */
+  private async runClip(job: TtsJob, pace: number): Promise<void> {
     const code = toTranslateCode(this.params.target);
+    const ctl = new AbortController();
+    this.ttsAborts.add(ctl);
+    const sentAt = this.nowMs();
     try {
       // metered when sent (each attempt), as for translation
-      const r = await this.synthesizeFn(job.text, code, (chars) => this.meterTtsChars(chars));
+      const r = await this.synthesizeFn(job.text, code, (chars) => this.meterTtsChars(chars), {
+        pace,
+        signal: ctl.signal,
+        onStatus: (s) => this.countStatus(s),
+      });
       job.msg = { type: 'audio', id: job.id, mime: sarvam.ttsMime(this.deps.config), data: r.audio };
     } catch {
+      if (this.shuttingDown) return;
+      this.ttsFailed++;
       this.deps.log('tts_failed', { user: this.userId, target: this.params.target });
       job.msg = { type: 'audio', id: job.id, error: 'tts_failed' };
+    } finally {
+      this.ttsAborts.delete(ctl);
     }
+    if (this.shuttingDown) return;
+    const ms = Math.max(0, this.nowMs() - sentAt);
+    job.timing = { ...job.timing, ttsFirstMs: ms, ttsTotalMs: ms }; // a whole clip arrives at once
     job.state = 'done';
     this.ttsInflight--;
     this.flushSpeech();
     this.pumpSpeech();
   }
 
-  /** Sends finished audio strictly in id order. */
+  /** Streamed: `audio_start`, binary frames as the audio arrives, then `audio_end`; sentences may interleave. */
+  private async runStream(job: TtsJob, pace: number): Promise<void> {
+    const code = toTranslateCode(this.params.target);
+    const id = job.id;
+    const ctl = new AbortController();
+    this.ttsAborts.add(ctl);
+    const sentAt = this.nowMs();
+    let firstAt: number | undefined;
+    let odd: number | undefined; // a trailing odd byte, carried to this sentence's next frame
+    let failed = false;
+    this.send({ type: 'audio_start', id, sampleRate: this.deps.config.ttsStreamSampleRate });
+    try {
+      await this.synthesizeStreamFn(job.text, code, {
+        pace,
+        signal: ctl.signal,
+        // metered when sent (each attempt, fallback included)
+        onAttempt: (chars) => this.meterTtsChars(chars),
+        onStatus: (s) => this.countStatus(s),
+        onAudio: (pcm) => {
+          firstAt ??= this.nowMs();
+          odd = this.sendPcm(id, pcm, odd, ctl);
+        },
+        totalTimeoutMs: this.timers.ttsTotalTimeoutMs,
+        idleTimeoutMs: this.timers.ttsIdleTimeoutMs,
+        ...(this.deps.ttsTimers ? { timers: this.deps.ttsTimers } : {}),
+      });
+    } catch {
+      failed = true;
+    } finally {
+      this.ttsAborts.delete(ctl);
+    }
+    if (this.shuttingDown) return;
+    if (failed) {
+      this.ttsFailed++;
+      this.deps.log('tts_failed', { user: this.userId, target: this.params.target });
+    }
+    this.send(failed ? { type: 'audio_end', id, error: 'tts_failed' } : { type: 'audio_end', id });
+    const end = this.nowMs();
+    this.sendTiming({
+      ...job.timing,
+      ...(firstAt === undefined ? {} : { ttsFirstMs: Math.max(0, firstAt - sentAt) }),
+      ttsTotalMs: Math.max(0, end - sentAt),
+    });
+    job.state = 'done';
+    this.ttsInflight--;
+    this.flushSpeech();
+    this.pumpSpeech();
+  }
+
+  /**
+   * Sends PCM as one binary frame: 4-byte big-endian sentence id, then an even number of bytes. Returns the odd
+   * trailing byte, if any, for the next frame. A client that does not keep up cuts the sentence off.
+   */
+  private sendPcm(id: number, pcm: Uint8Array, odd: number | undefined, ctl: AbortController): number | undefined {
+    if (pcm.length === 0) return odd;
+    const len = pcm.length + (odd === undefined ? 0 : 1);
+    const even = len & ~1;
+    const next = even < len ? pcm[pcm.length - 1] : undefined;
+    if (even === 0) return next;
+    if (this.ws.readyState !== this.ws.OPEN) return next;
+    if (this.ws.bufferedAmount > MAX_CLIENT_AUDIO_BUFFER) {
+      ctl.abort();
+      return next;
+    }
+    const frame = Buffer.allocUnsafe(4 + even);
+    frame.writeUInt32BE(id, 0);
+    if (odd === undefined) frame.set(pcm.subarray(0, even), 4);
+    else {
+      frame[4] = odd;
+      frame.set(pcm.subarray(0, even - 1), 5);
+    }
+    this.ws.send(frame, { binary: true });
+    return next;
+  }
+
+  /** Sends finished audio strictly in id order (whole clips); streamed sentences need no ordering here. */
   private flushSpeech(): void {
+    if (this.voiceStream) {
+      this.ttsJobs = this.ttsJobs.filter((j) => j.state !== 'done');
+      return;
+    }
     while (this.ttsJobs[0]?.state === 'done') {
       const job = this.ttsJobs.shift()!;
-      if (job.msg) this.send(job.msg);
+      if (!job.msg) continue;
+      this.send(job.msg);
+      this.sendTiming(job.timing);
     }
+  }
+
+  private sendTiming(t: Timing): void {
+    const keep = (list: number[], v: number | undefined): void => {
+      if (v === undefined) return;
+      list.push(v);
+      if (list.length > MAX_STAGE_SAMPLES) list.shift();
+    };
+    keep(this.stages.heard, t.heardMs);
+    keep(this.stages.translate, t.translateMs);
+    keep(this.stages.ttsFirst, t.ttsFirstMs);
+    keep(this.stages.ttsTotal, t.ttsTotalMs);
+    this.send({ type: 'timing', ...t });
+  }
+
+  private countStatus(status: number): void {
+    if (status === 429) this.upstream429++;
   }
 
   private meterTtsChars(chars: number): void {
@@ -437,7 +630,13 @@ export class Session {
     const t0 = Date.now();
     try {
       // metered when sent (each attempt), so in-flight and retried calls count even if the client leaves
-      const r = await this.translateFn(text, lang, target, (chars) => this.meterChars(chars));
+      const r = await this.translateFn(
+        text,
+        lang,
+        target,
+        (chars) => this.meterChars(chars),
+        (s) => this.countStatus(s),
+      );
       return { text: r.text, ms: Date.now() - t0, failed: false };
     } catch {
       this.deps.log('translate_failed', { user: this.userId, target });
@@ -471,12 +670,14 @@ export class Session {
     this.stt?.close();
     this.sttOpen = false;
     this.ttsJobs = []; // sentences still waiting for speech are abandoned; requests already sent are metered
+    for (const ctl of this.ttsAborts) ctl.abort();
+    this.ttsAborts.clear();
     try {
       if (errorCode) this.send({ type: 'error', code: errorCode, message: errorCode });
       if (this.startedAt > 0) {
         // shuttingDown only blocks new input; the last sentence is still translated if the client is open.
         if (this.ws.readyState === this.ws.OPEN) {
-          this.emit(this.segmenter.flush());
+          this.cut(() => this.segmenter.flush());
           await this.outChain; // client gone: nobody to send to, so do not wait on translations
         }
         const finalWrite = this.writeUsage(true);
@@ -489,6 +690,13 @@ export class Session {
           ttsChars: this.ttsChars,
           inr: round(this.sessionInr),
           droppedFrames: this.droppedFrames,
+          ...percentiles('heard', this.stages.heard),
+          ...percentiles('translate', this.stages.translate),
+          ...percentiles('ttsFirst', this.stages.ttsFirst),
+          ...percentiles('ttsTotal', this.stages.ttsTotal),
+          skipped: this.skipped,
+          ttsFailed: this.ttsFailed,
+          upstream429: this.upstream429,
           reason: errorCode ?? 'closed',
         });
       }
@@ -503,3 +711,20 @@ export class Session {
 }
 
 const round = (n: number): number => Math.round(n * 1000) / 1000;
+
+/**
+ * Faster speech instead of pitch-shifted playback: `base` (`TTS_PACE`) with nothing waiting, ×1.1 with one sentence
+ * waiting, ×1.2 with two or more, at most 2.0.
+ */
+export function paceFor(base: number, waiting: number): number {
+  const factor = waiting <= 0 ? 1 : waiting === 1 ? 1.1 : 1.2;
+  return Math.min(2, Math.round(base * factor * 100) / 100);
+}
+
+/** Nearest-rank p50 and p95 in ms, as `<name>P50Ms` and `<name>P95Ms`; nothing when there are no samples. */
+export function percentiles(name: string, samples: readonly number[]): Record<string, number> {
+  if (samples.length === 0) return {};
+  const sorted = [...samples].sort((a, b) => a - b);
+  const at = (p: number): number => sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)] ?? 0;
+  return { [`${name}P50Ms`]: Math.round(at(0.5)), [`${name}P95Ms`]: Math.round(at(0.95)) };
+}

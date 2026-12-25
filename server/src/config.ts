@@ -32,6 +32,13 @@ export interface Config {
   readonly ttsSampleRate: number;
   readonly ttsPace: number;
   readonly ttsInrPer1k: number;
+  /** Speech is synthesised with the HTTP stream endpoint and forwarded as it arrives; false is the whole-clip call. */
+  readonly ttsStreaming: boolean;
+  readonly ttsStreamUrl: string;
+  /** PCM sample rate asked of the stream endpoint (and of the whole-clip call used as its fallback). */
+  readonly ttsStreamSampleRate: number;
+  /** Sent as `silence_duration_ms` on the speech-to-text connection; undefined sends nothing. */
+  readonly sttSilenceMs: number | undefined;
 }
 
 type Env = Record<string, string | undefined>;
@@ -72,13 +79,25 @@ function num(env: Env, name: string, def: number): number {
 }
 
 const TTS_SAMPLE_RATES = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
+const TTS_STREAM_SAMPLE_RATES = [8000, 16000, 22050, 24000];
 
 /** Reads the voice settings. Model-specific values are required only when `TTS_MODEL` is set. */
 function loadTts(
   env: Env,
 ): Pick<
   Config,
-  'ttsModel' | 'ttsUrl' | 'ttsSpeaker' | 'ttsLangs' | 'ttsMaxChars' | 'ttsCodec' | 'ttsSampleRate' | 'ttsPace' | 'ttsInrPer1k'
+  | 'ttsModel'
+  | 'ttsUrl'
+  | 'ttsSpeaker'
+  | 'ttsLangs'
+  | 'ttsMaxChars'
+  | 'ttsCodec'
+  | 'ttsSampleRate'
+  | 'ttsPace'
+  | 'ttsInrPer1k'
+  | 'ttsStreaming'
+  | 'ttsStreamUrl'
+  | 'ttsStreamSampleRate'
 > {
   const ttsModel = (env['TTS_MODEL'] ?? '').trim();
   const on = ttsModel !== '';
@@ -90,6 +109,12 @@ function loadTts(
   }
   const pace = num(env, 'TTS_PACE', 1.0);
   if (pace < 0.5 || pace > 2) throw new Error('Invalid number for TTS_PACE: expected 0.5-2.0');
+  const streaming = str(env, 'TTS_STREAMING', '1').trim();
+  if (streaming !== '0' && streaming !== '1') throw new Error('Invalid value for TTS_STREAMING: expected 0 or 1');
+  const streamRate = num(env, 'TTS_STREAM_SAMPLE_RATE', 24000);
+  if (!TTS_STREAM_SAMPLE_RATES.includes(streamRate)) {
+    throw new Error(`Invalid number for TTS_STREAM_SAMPLE_RATE: expected one of ${TTS_STREAM_SAMPLE_RATES.join(', ')}`);
+  }
   const maxCharsSet = (env['TTS_MAX_CHARS'] ?? '').trim() !== '';
   return {
     ttsModel,
@@ -101,7 +126,20 @@ function loadTts(
     ttsSampleRate: sampleRate,
     ttsPace: pace,
     ttsInrPer1k: num(env, 'TTS_INR_PER_1K', 3.0),
+    ttsStreaming: streaming === '1',
+    ttsStreamUrl: str(env, 'TTS_STREAM_URL', 'https://api.sarvam.ai/text-to-speech/stream'),
+    ttsStreamSampleRate: streamRate,
   };
+}
+
+function sttSilence(env: Env): number | undefined {
+  const raw = (env['STT_SILENCE_MS'] ?? '').trim();
+  if (raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 200 || n > 2000) {
+    throw new Error('Invalid number for STT_SILENCE_MS: expected an integer 200-2000');
+  }
+  return n;
 }
 
 /** Reads all configuration from the given environment. Throws a clear message on bad input. */
@@ -119,6 +157,7 @@ export function loadConfig(env: Env = process.env): Config {
     translateUrl: str(env, 'SARVAM_TRANSLATE_URL', 'https://api.sarvam.ai/translate'),
     sttModel: required(env, 'STT_MODEL'),
     sttStreamType: required(env, 'STT_STREAM_TYPE'),
+    sttSilenceMs: sttSilence(env),
     translateModel: required(env, 'TRANSLATE_MODEL'),
     translateMode: (env['TRANSLATE_MODE'] ?? '').trim(),
     translateMaxChars: positiveInt(env, 'TRANSLATE_MAX_CHARS'),
