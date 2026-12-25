@@ -1,0 +1,203 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import WebSocket, { WebSocketServer } from 'ws';
+import { loadConfig } from '../src/config.js';
+import { startRelay } from '../src/index.js';
+import { MemoryUsageStore } from '../src/usage.js';
+
+const KEY = 'test-key-not-real';
+
+interface FakeStt {
+  url: string;
+  headers: http.IncomingHttpHeaders[];
+  queries: URLSearchParams[];
+  frames: number[];
+  onFrames(n: number, fn: (ws: WebSocket) => void): void;
+  close(): void;
+}
+
+async function fakeStt(): Promise<FakeStt> {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((r) => wss.once('listening', r));
+  const fake: FakeStt = {
+    url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/speech-to-text-realtime/ws`,
+    headers: [],
+    queries: [],
+    frames: [],
+    onFrames: () => {},
+    close: () => wss.close(),
+  };
+  let trigger: { n: number; fn: (ws: WebSocket) => void } | undefined;
+  fake.onFrames = (n, fn) => (trigger = { n, fn });
+  wss.on('connection', (ws, req) => {
+    fake.headers.push(req.headers);
+    fake.queries.push(new URL(req.url ?? '', 'http://x').searchParams);
+    ws.send(JSON.stringify({ event: 'session.begin', request_id: 'r', config: {} }));
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) return;
+      fake.frames.push((data as Buffer).length);
+      if (trigger && fake.frames.length === trigger.n) trigger.fn(ws);
+    });
+  });
+  return fake;
+}
+
+async function fakeTranslate(): Promise<{ url: string; inputs: string[]; close(): void }> {
+  const inputs: string[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const body = JSON.parse(raw) as { input: string };
+      inputs.push(body.input);
+      // the first sentence is slower, so translations finish out of order
+      const delay = inputs.length === 1 ? 150 : 0;
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ translated_text: `HI(${body.input})` }));
+      }, delay);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/translate`,
+    inputs,
+    close: () => server.close(),
+  };
+}
+
+type Msg = Record<string, unknown>;
+
+function connect(port: number, query: string): { ws: WebSocket; msgs: Msg[]; waitFor(p: (m: Msg) => boolean): Promise<Msg> } {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/live?${query}`);
+  const msgs: Msg[] = [];
+  const waiters: Array<{ p: (m: Msg) => boolean; r: (m: Msg) => void }> = [];
+  ws.on('message', (d) => {
+    const m = JSON.parse(d.toString()) as Msg;
+    msgs.push(m);
+    for (const w of [...waiters]) {
+      if (w.p(m)) {
+        waiters.splice(waiters.indexOf(w), 1);
+        w.r(m);
+      }
+    }
+  });
+  const waitFor = (p: (m: Msg) => boolean): Promise<Msg> => {
+    const hit = msgs.find(p);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((r) => waiters.push({ p, r }));
+  };
+  return { ws, msgs, waitFor };
+}
+
+const open = (ws: WebSocket): Promise<void> => new Promise((r) => ws.once('open', () => r()));
+
+async function until(cond: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (await cond()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.fail('condition not reached');
+}
+
+const fastTimers = { authTimeoutMs: 150, meterIntervalMs: 60_000, limitCheckIntervalMs: 20, idleFlushMs: 60_000 };
+
+test('relay: auth, ready, partial, ordered finals, metering', async () => {
+  const stt = await fakeStt();
+  const tr = await fakeTranslate();
+  const config = loadConfig({
+    SARVAM_API_KEY: KEY,
+    SARVAM_STT_URL: stt.url,
+    SARVAM_TRANSLATE_URL: tr.url,
+    AUTH_DISABLED: '1',
+    PORT: '0',
+  });
+  const store = new MemoryUsageStore();
+  const relay = await startRelay({ config, store, timers: fastTimers, log: () => {} });
+
+  stt.onFrames(3, (ws) => {
+    ws.send(JSON.stringify({ event: 'transcript.partial', utterance_idx: 0, text: 'This is the first sentence. And the', language: 'en-IN' }));
+    ws.send(JSON.stringify({ event: 'transcript.final', utterance_idx: 0, text: 'This is the first sentence. And the second one.', language: 'en-IN' }));
+  });
+
+  const c = connect(relay.port, 'target=hi-IN&source=en-IN');
+  await open(c.ws);
+  c.ws.send(JSON.stringify({ type: 'auth', devUser: 'tester' }));
+  const ready = await c.waitFor((m) => m['type'] === 'ready');
+  assert.equal(ready['userId'], 'dev:tester');
+  assert.equal(ready['remainingSeconds'], 600);
+  for (let i = 0; i < 3; i++) c.ws.send(Buffer.alloc(3200), { binary: true });
+  c.ws.send(Buffer.alloc(16_001), { binary: true }); // oversized: dropped
+  await c.waitFor((m) => m['type'] === 'final' && m['id'] === 1);
+
+  assert.equal(stt.headers[0]?.['api-subscription-key'], KEY);
+  const q = stt.queries[0]!;
+  assert.equal(q.get('language_code'), 'en-IN');
+  assert.equal(q.get('model'), 'saaras:v4');
+  assert.equal(q.get('mode'), 'transcribe');
+  assert.equal(q.get('sample_rate'), '16000');
+  assert.equal(q.get('encoding'), 'linear16');
+  assert.equal(q.get('stream_type'), 'fast');
+  assert.deepEqual(stt.frames, [3200, 3200, 3200]);
+
+  const seq = c.msgs.map((m) => (m['type'] === 'final' ? `final${m['id']}` : m['type']));
+  assert.deepEqual(seq, ['ready', 'partial', 'final0', 'final1']);
+  const f0 = c.msgs[2] as Msg;
+  assert.deepEqual(f0['source'], { text: 'This is the first sentence.', lang: 'en-IN' });
+  assert.deepEqual(f0['translated'], { text: 'HI(This is the first sentence.)', lang: 'hi-IN' });
+  assert.deepEqual((c.msgs[3] as Msg)['translated'], { text: 'HI(And the second one.)', lang: 'hi-IN' });
+
+  c.ws.close();
+  const chars = 'This is the first sentence.'.length + 'And the second one.'.length;
+  await until(async () => (await store.getUser('dev:tester')).translateChars === chars);
+  const used = await store.getUser('dev:tester');
+  assert.ok(Math.abs(used.sttSeconds - 0.3) < 1e-9);
+  assert.ok(used.inr > 0);
+  assert.deepEqual(await store.getTotal(), used);
+  await until(async () => relay.limits.activeCount === 0);
+
+  await relay.close();
+  stt.close();
+  tr.close();
+});
+
+test('relay: quota error, bad target, auth_unavailable', async () => {
+  const stt = await fakeStt();
+  const base = { SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, PORT: '0' };
+  const relay = await startRelay({
+    config: loadConfig({ ...base, AUTH_DISABLED: '1', USER_FREE_MINUTES: '0.001' }),
+    timers: fastTimers,
+    log: () => {},
+  });
+
+  const q = connect(relay.port, 'target=hi-IN');
+  await open(q.ws);
+  q.ws.send(JSON.stringify({ type: 'auth' }));
+  await q.waitFor((m) => m['type'] === 'ready');
+  q.ws.send(Buffer.alloc(3200), { binary: true });
+  const err = await q.waitFor((m) => m['type'] === 'error');
+  assert.equal(err['code'], 'quota');
+
+  const b = connect(relay.port, 'target=xx-IN');
+  assert.equal((await b.waitFor((m) => m['type'] === 'error'))['code'], 'bad_target');
+
+  const t = connect(relay.port, 'target=hi-IN');
+  await open(t.ws);
+  assert.equal((await t.waitFor((m) => m['type'] === 'error'))['code'], 'auth_timeout');
+  await relay.close();
+
+  const noAuth = await startRelay({ config: loadConfig(base), log: () => {} });
+  const n = connect(noAuth.port, 'target=hi-IN');
+  await open(n.ws);
+  n.ws.send(JSON.stringify({ type: 'auth' }));
+  assert.equal((await n.waitFor((m) => m['type'] === 'error'))['code'], 'auth_unavailable');
+
+  const health = await fetch(`http://127.0.0.1:${noAuth.port}/healthz`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+  assert.equal((await fetch(`http://127.0.0.1:${noAuth.port}/other`)).status, 404);
+  await noAuth.close();
+  stt.close();
+});
