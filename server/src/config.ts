@@ -21,6 +21,17 @@ export interface Config {
   readonly maxConcurrent: number;
   readonly sttInrPerMin: number;
   readonly translateInrPer1k: number;
+  /** Empty means the voice feature is off. */
+  readonly ttsModel: string;
+  readonly ttsUrl: string;
+  readonly ttsSpeaker: string;
+  /** Language codes speech can be made in. */
+  readonly ttsLangs: ReadonlySet<string>;
+  readonly ttsMaxChars: number;
+  readonly ttsCodec: 'mp3' | 'wav';
+  readonly ttsSampleRate: number;
+  readonly ttsPace: number;
+  readonly ttsInrPer1k: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -60,6 +71,39 @@ function num(env: Env, name: string, def: number): number {
   return n;
 }
 
+const TTS_SAMPLE_RATES = [8000, 16000, 22050, 24000, 32000, 44100, 48000];
+
+/** Reads the voice settings. Model-specific values are required only when `TTS_MODEL` is set. */
+function loadTts(
+  env: Env,
+): Pick<
+  Config,
+  'ttsModel' | 'ttsUrl' | 'ttsSpeaker' | 'ttsLangs' | 'ttsMaxChars' | 'ttsCodec' | 'ttsSampleRate' | 'ttsPace' | 'ttsInrPer1k'
+> {
+  const ttsModel = (env['TTS_MODEL'] ?? '').trim();
+  const on = ttsModel !== '';
+  const codec = str(env, 'TTS_CODEC', 'mp3').trim();
+  if (codec !== 'mp3' && codec !== 'wav') throw new Error('Invalid value for TTS_CODEC: expected mp3 or wav');
+  const sampleRate = num(env, 'TTS_SAMPLE_RATE', 22050);
+  if (!TTS_SAMPLE_RATES.includes(sampleRate)) {
+    throw new Error(`Invalid number for TTS_SAMPLE_RATE: expected one of ${TTS_SAMPLE_RATES.join(', ')}`);
+  }
+  const pace = num(env, 'TTS_PACE', 1.0);
+  if (pace < 0.5 || pace > 2) throw new Error('Invalid number for TTS_PACE: expected 0.5-2.0');
+  const maxCharsSet = (env['TTS_MAX_CHARS'] ?? '').trim() !== '';
+  return {
+    ttsModel,
+    ttsUrl: str(env, 'TTS_URL', 'https://api.sarvam.ai/text-to-speech'),
+    ttsSpeaker: on ? required(env, 'TTS_SPEAKER') : (env['TTS_SPEAKER'] ?? '').trim(),
+    ttsLangs: on ? langList(env, 'TTS_LANGS') : new Set<string>(),
+    ttsMaxChars: on || maxCharsSet ? positiveInt(env, 'TTS_MAX_CHARS') : 0,
+    ttsCodec: codec,
+    ttsSampleRate: sampleRate,
+    ttsPace: pace,
+    ttsInrPer1k: num(env, 'TTS_INR_PER_1K', 3.0),
+  };
+}
+
 /** Reads all configuration from the given environment. Throws a clear message on bad input. */
 export function loadConfig(env: Env = process.env): Config {
   const key = env['SARVAM_API_KEY'];
@@ -89,5 +133,6 @@ export function loadConfig(env: Env = process.env): Config {
     maxConcurrent: num(env, 'MAX_CONCURRENT', 3),
     sttInrPerMin: num(env, 'STT_INR_PER_MIN', 0.49),
     translateInrPer1k: num(env, 'TRANSLATE_INR_PER_1K', 2.0),
+    ...loadTts(env),
   });
 }

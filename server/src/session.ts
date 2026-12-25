@@ -3,7 +3,7 @@ import type { Config } from './config.js';
 import { ALL_LANGS, toTranslateCode } from './languages.js';
 import { Segmenter } from './segmenter.js';
 import * as sarvam from './sarvam.js';
-import type { SttConnection, SttHandlers, SttParams, TranslateResult } from './sarvam.js';
+import type { SttConnection, SttHandlers, SttParams, SynthesizeResult, TranslateResult } from './sarvam.js';
 import { costInr, isoDay } from './usage.js';
 import type { Limits } from './usage.js';
 
@@ -38,8 +38,27 @@ export interface SessionDeps {
     target: string,
     onAttempt?: (chars: number) => void,
   ) => Promise<TranslateResult>;
+  synthesize?: (
+    text: string,
+    languageCode: string,
+    onAttempt?: (chars: number) => void,
+  ) => Promise<SynthesizeResult>;
 }
 
+export interface SessionParams extends SttParams {
+  /** The client asked for translated voice. */
+  voice?: boolean;
+}
+
+interface TtsJob {
+  id: number;
+  text: string;
+  state: 'waiting' | 'inflight' | 'done';
+  msg?: Record<string, unknown>;
+}
+
+const MAX_TTS_INFLIGHT = 2;
+const MAX_TTS_WAITING = 3;
 const MAX_FRAME_BYTES = 16_000;
 const BYTES_PER_SECOND = 32_000;
 const AUDIO_BURST_SECONDS = 3;
@@ -56,6 +75,11 @@ export class Session {
   private readonly segmenter = new Segmenter();
   private readonly openSttFn: NonNullable<SessionDeps['openStt']>;
   private readonly translateFn: NonNullable<SessionDeps['translate']>;
+  private readonly synthesizeFn: NonNullable<SessionDeps['synthesize']>;
+  /** Voice was requested and the model and target language allow it. */
+  private readonly voiceOn: boolean;
+  private ttsJobs: TtsJob[] = [];
+  private ttsInflight = 0;
 
   private userId = '';
   private stt: SttConnection | undefined;
@@ -79,6 +103,8 @@ export class Session {
   private translatedChars = 0;
   private writtenSeconds = 0;
   private writtenChars = 0;
+  private ttsChars = 0;
+  private writtenTtsChars = 0;
   private sessionInr = 0;
   private lang = '';
   private nextId = 0;
@@ -87,7 +113,7 @@ export class Session {
 
   constructor(
     private readonly ws: WebSocket,
-    private readonly params: SttParams,
+    private readonly params: SessionParams,
     private readonly deps: SessionDeps,
   ) {
     this.done = new Promise((r) => (this.resolveDone = r));
@@ -95,6 +121,9 @@ export class Session {
     this.now = deps.now ?? (() => new Date());
     this.openSttFn = deps.openStt ?? ((p, h) => sarvam.openStt(deps.config, p, h));
     this.translateFn = deps.translate ?? ((t, s, g, a) => sarvam.translate(deps.config, t, s, g, a));
+    this.synthesizeFn = deps.synthesize ?? ((t, l, a) => sarvam.synthesize(deps.config, t, l, a));
+    this.voiceOn =
+      params.voice === true && deps.config.ttsModel !== '' && deps.config.ttsLangs.has(toTranslateCode(params.target));
     this.lang = params.source;
 
     ws.on('message', (data, isBinary) => this.onClientMessage(data as Buffer, isBinary));
@@ -189,7 +218,7 @@ export class Session {
       () => void this.shutdown('stt_unavailable'),
       this.timers.sttConnectTimeoutMs,
     );
-    this.stt = this.openSttFn(this.params, {
+    this.stt = this.openSttFn({ target: this.params.target, source: this.params.source }, {
       onOpen: () => {
         clearTimeout(this.connectTimer);
         if (this.shuttingDown) return;
@@ -198,7 +227,7 @@ export class Session {
         this.readyAt = this.startedAt;
         this.quotaEndBytes = this.forwardedBytes + remainingSeconds * BYTES_PER_SECOND;
         this.startTimers();
-        this.send({ type: 'ready', userId: this.userId, remainingSeconds });
+        this.send({ type: 'ready', userId: this.userId, remainingSeconds, voice: this.voiceOn });
         this.deps.log('session_start', { user: this.userId, target: this.params.target });
       },
       onPartial: (idx, text, lang) => this.onPartial(idx, text, lang),
@@ -258,14 +287,17 @@ export class Session {
   private writeUsage(notify: boolean): Promise<void> {
     const seconds = this.currentSeconds();
     const chars = this.translatedChars;
+    const speechChars = this.ttsChars;
     const delta = {
       sttSeconds: seconds - this.writtenSeconds,
       translateChars: chars - this.writtenChars,
+      ttsChars: speechChars - this.writtenTtsChars,
       inr: 0,
     };
-    delta.inr = costInr(delta.sttSeconds, delta.translateChars, this.deps.config);
+    delta.inr = costInr(delta.sttSeconds, delta.translateChars, delta.ttsChars, this.deps.config);
     this.writtenSeconds = seconds;
     this.writtenChars = chars;
+    this.writtenTtsChars = speechChars;
     this.sessionInr += delta.inr;
     const day = isoDay(this.now());
     this.writeChain = this.writeChain.then(async () => {
@@ -279,6 +311,7 @@ export class Session {
           user: this.userId,
           target: this.params.target,
           seconds: round(this.currentSeconds()),
+          ttsChars: this.ttsChars,
           inr: round(this.sessionInr),
         });
       } catch {
@@ -334,8 +367,65 @@ export class Session {
           translateMs: r.ms,
           ...(r.failed ? { error: 'translate_failed' } : {}),
         });
+        // speech is made from the text shown in the target language: the translation, or the source for en-IN
+        const shown = r.text ?? (target === 'en-IN' && !r.failed ? text : null);
+        if (shown !== null) this.queueSpeech(id, shown);
       });
     }
+  }
+
+  private queueSpeech(id: number, text: string): void {
+    if (!this.voiceOn || this.shuttingDown || text.trim() === '') return;
+    this.ttsJobs.push({ id, text, state: 'waiting' });
+    this.pumpSpeech();
+    // staying live matters more than completeness: drop the oldest waiting sentence beyond the backlog
+    let waiting = this.ttsJobs.filter((j) => j.state === 'waiting');
+    while (waiting.length > MAX_TTS_WAITING) {
+      const oldest = waiting.shift()!;
+      oldest.state = 'done';
+      oldest.msg = { type: 'audio', id: oldest.id, error: 'skipped' };
+    }
+    this.flushSpeech();
+  }
+
+  private pumpSpeech(): void {
+    if (this.shuttingDown) return;
+    for (const job of this.ttsJobs) {
+      if (this.ttsInflight >= MAX_TTS_INFLIGHT) return;
+      if (job.state !== 'waiting') continue;
+      job.state = 'inflight';
+      this.ttsInflight++;
+      void this.runSpeech(job);
+    }
+  }
+
+  private async runSpeech(job: TtsJob): Promise<void> {
+    const code = toTranslateCode(this.params.target);
+    try {
+      // metered when sent (each attempt), as for translation
+      const r = await this.synthesizeFn(job.text, code, (chars) => this.meterTtsChars(chars));
+      job.msg = { type: 'audio', id: job.id, mime: sarvam.ttsMime(this.deps.config), data: r.audio };
+    } catch {
+      this.deps.log('tts_failed', { user: this.userId, target: this.params.target });
+      job.msg = { type: 'audio', id: job.id, error: 'tts_failed' };
+    }
+    job.state = 'done';
+    this.ttsInflight--;
+    this.flushSpeech();
+    this.pumpSpeech();
+  }
+
+  /** Sends finished audio strictly in id order. */
+  private flushSpeech(): void {
+    while (this.ttsJobs[0]?.state === 'done') {
+      const job = this.ttsJobs.shift()!;
+      if (job.msg) this.send(job.msg);
+    }
+  }
+
+  private meterTtsChars(chars: number): void {
+    this.ttsChars += chars;
+    if (this.usageClosed) void this.writeUsage(false);
   }
 
   private async translateSentence(
@@ -380,6 +470,7 @@ export class Session {
     clearInterval(this.limitTimer);
     this.stt?.close();
     this.sttOpen = false;
+    this.ttsJobs = []; // sentences still waiting for speech are abandoned; requests already sent are metered
     try {
       if (errorCode) this.send({ type: 'error', code: errorCode, message: errorCode });
       if (this.startedAt > 0) {
@@ -395,6 +486,7 @@ export class Session {
           user: this.userId,
           target: this.params.target,
           seconds: round(this.currentSeconds()),
+          ttsChars: this.ttsChars,
           inr: round(this.sessionInr),
           droppedFrames: this.droppedFrames,
           reason: errorCode ?? 'closed',
