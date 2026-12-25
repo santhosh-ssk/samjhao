@@ -38,6 +38,13 @@ test('a tab sender can never send page or offscreen messages, whatever its URL s
   assert.equal(senderKind({ ...content, url: `${BASE}sidepanel.html` }, ID), null);
 });
 
+test('the voice counts come only from the offscreen document', () => {
+  assert.equal(acceptMessage('offscreenVoiceStats', offscreen, ID), true);
+  for (const s of [content, sidePanel, { ...content, url: `${BASE}offscreen.html` }]) {
+    assert.equal(acceptMessage('offscreenVoiceStats', s, ID), false);
+  }
+});
+
 test('prerendered, cached or unloading pages and sub-frames get no answer', () => {
   for (const documentLifecycle of ['prerender', 'cached', 'pending_deletion', undefined]) {
     assert.deepEqual(accepted({ ...content, documentLifecycle }), [], String(documentLifecycle));

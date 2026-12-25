@@ -17,6 +17,7 @@ import {
 } from './settings.js';
 import { TIMING_KEY, delayLine, parseTimings, type SentenceTiming } from './timing.js';
 import { TRANSCRIPT_KEY, atBottom, parseTranscript, transcriptText, type Transcript } from './transcript.js';
+import { VOICE_STATS_KEY, parseVoiceStats, voiceStatsDetail, voiceStatsLine, type VoiceStats } from './voice-stats.js';
 
 const VOLUME_SAVE_MS = 100;
 
@@ -26,6 +27,7 @@ const actionBtn = $<HTMLButtonElement>('action');
 const statusLine = $<HTMLParagraphElement>('status');
 const remainingLine = $<HTMLParagraphElement>('remaining');
 const delayText = $<HTMLParagraphElement>('delay');
+const voiceStatsText = $<HTMLParagraphElement>('voiceStats');
 const sourceLang = $<HTMLSelectElement>('sourceLang');
 const targetLang = $<HTMLSelectElement>('targetLang');
 const sameHint = $<HTMLParagraphElement>('sameHint');
@@ -39,6 +41,7 @@ const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 let session: Session = parseSession(undefined);
 let activeTabId: number | null = null;
 let timings: SentenceTiming[] = [];
+let voiceStats: VoiceStats | null = null;
 
 // ---- header: status and Start/Stop ----
 
@@ -48,6 +51,10 @@ function render(): void {
   const delay = session.state === 'live' ? delayLine(timings) : null;
   delayText.textContent = delay ?? '';
   delayText.hidden = delay === null;
+  const stats = session.state === 'live' ? voiceStats : null;
+  voiceStatsText.textContent = stats ? voiceStatsLine(stats) : '';
+  voiceStatsText.title = stats ? voiceStatsDetail(stats) : '';
+  voiceStatsText.hidden = stats === null;
   remainingLine.textContent = v.remaining ?? '';
   remainingLine.hidden = v.remaining === null;
   actionBtn.textContent = v.action === 'stop' ? 'Stop' : 'Start';
@@ -75,9 +82,10 @@ actionBtn.addEventListener('click', () => {
 });
 
 chrome.tabs.onActivated.addListener(() => void queryActiveTab());
-void chrome.storage.session.get([SESSION_KEY, TIMING_KEY]).then((got) => {
+void chrome.storage.session.get([SESSION_KEY, TIMING_KEY, VOICE_STATS_KEY]).then((got) => {
   session = parseSession(got[SESSION_KEY]);
   timings = parseTimings(got[TIMING_KEY]);
+  voiceStats = parseVoiceStats(got[VOICE_STATS_KEY]);
   render();
 });
 
@@ -144,6 +152,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (area === 'session' && changes[TIMING_KEY]) {
     timings = parseTimings(changes[TIMING_KEY].newValue);
+    render();
+  }
+  if (area === 'session' && changes[VOICE_STATS_KEY]) {
+    voiceStats = parseVoiceStats(changes[VOICE_STATS_KEY].newValue);
     render();
   }
   if (area === 'session' && changes[TRANSCRIPT_KEY]) showTranscript(parseTranscript(changes[TRANSCRIPT_KEY].newValue));

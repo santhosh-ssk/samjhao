@@ -24,6 +24,7 @@ import {
   type Transcript,
 } from './transcript.js';
 import { TIMING_KEY, addTiming, parseTiming, parseTimings } from './timing.js';
+import { VOICE_STATS_KEY, parseVoiceStats } from './voice-stats.js';
 
 const OFFSCREEN_URL = 'offscreen.html';
 /** Relay events a tab may see; speech (`audio`, `audio_start`, `audio_end`) and `timing` never go to a page. */
@@ -229,6 +230,7 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
   const sessionId = crypto.randomUUID();
   await setTranscript(emptyTranscript());
   await chrome.storage.session.set({ [TIMING_KEY]: [] });
+  await chrome.storage.session.remove(VOICE_STATS_KEY);
   // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
     ...IDLE,
@@ -380,6 +382,15 @@ function onMessage(
         await chrome.storage.session.set({ [TIMING_KEY]: addTiming(parseTimings(got[TIMING_KEY]), t) });
       });
       return;
+    case 'offscreenVoiceStats':
+      void serial(async () => {
+        const s = await getSession();
+        const stats = parseVoiceStats(msg.stats);
+        if (!stats || !isCurrentSession(msg.sessionId, s.sessionId) || !isActive(s)) return;
+        // numbers only, for the side view, like the timings
+        await chrome.storage.session.set({ [VOICE_STATS_KEY]: stats });
+      });
+      return;
   }
 }
 
@@ -473,7 +484,7 @@ async function reset(): Promise<void> {
   await closeOffscreen();
   cached = null;
   transcript = null;
-  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY]);
+  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY, VOICE_STATS_KEY]);
   await chrome.action.setBadgeText({ text: '' });
 }
 

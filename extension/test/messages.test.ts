@@ -60,6 +60,11 @@ test('streamed speech and timing messages', () => {
     error: 'tts_failed',
   });
   assert.deepEqual(parseRelayEvent('{"type":"audio_end","id":2,"error":"weird"}'), { type: 'audio_end', id: 2 });
+  assert.deepEqual(parseRelayEvent('{"type":"audio_end","id":3,"error":"none"}'), {
+    type: 'audio_end',
+    id: 3,
+    error: 'none',
+  });
   for (const bad of ['{"type":"audio_start","id":2}', '{"type":"audio_start","id":1.5,"sampleRate":1}', '{"type":"audio_end"}']) {
     assert.equal(parseRelayEvent(bad), null, bad);
   }

@@ -1,5 +1,6 @@
 import type { AudioMode, Settings } from './settings.js';
 import { parseTiming, type SentenceTiming } from './timing.js';
+import type { VoiceStats } from './voice-stats.js';
 
 // ---- relay protocol (see README.md) ----
 
@@ -50,11 +51,11 @@ export interface RelayAudioStart {
   id: number;
   sampleRate: number;
 }
-/** No more frames for `id`. */
+/** No more frames for `id`; `none`: the piece gets no speech (no `audio_start` was sent). */
 export interface RelayAudioEnd {
   type: 'audio_end';
   id: number;
-  error?: 'tts_failed' | 'skipped';
+  error?: 'tts_failed' | 'skipped' | 'none';
 }
 /** The relay's delays for one sentence (numbers only). */
 export interface RelayTiming extends SentenceTiming {
@@ -132,7 +133,7 @@ export function parseRelayEvent(data: string): RelayEvent | null {
         : null;
     case 'audio_end':
       if (!Number.isInteger(m.id)) return null;
-      return m.error === 'tts_failed' || m.error === 'skipped'
+      return m.error === 'tts_failed' || m.error === 'skipped' || m.error === 'none'
         ? { type: 'audio_end', id: m.id as number, error: m.error }
         : { type: 'audio_end', id: m.id as number };
     case 'timing': {
@@ -225,7 +226,8 @@ export type ToBackground =
       code?: string;
     }
   | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: ForwardedRelayEvent }
-  | { to: 'background'; type: 'offscreenTiming'; sessionId: string; timing: SentenceTiming };
+  | { to: 'background'; type: 'offscreenTiming'; sessionId: string; timing: SentenceTiming }
+  | { to: 'background'; type: 'offscreenVoiceStats'; sessionId: string; stats: VoiceStats };
 
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {

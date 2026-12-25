@@ -14,6 +14,13 @@ import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
 import { StreamScheduler, TICK_MS, int16ToFloat32, parseAudioFrame, type PlayOp } from './stream-player.js';
 import { TimingJoin, parseTiming, type SentenceTiming } from './timing.js';
 import { base64ToBytes, clipsToDrop, originalGain } from './voice.js';
+import {
+  STATS_REPORT_MS,
+  StatsReporter,
+  VoiceCounts,
+  clientStatsMessage,
+  type VoiceStats,
+} from './voice-stats.js';
 
 const RECONNECT_MS = 1_000;
 /**
@@ -82,6 +89,11 @@ const scheduler = new StreamScheduler({
   onDiscard: (id) => timing.onDropped(id),
 });
 
+// What the player did, per relay connection: looked at every second while the connection has voice.
+const clipCounts = new VoiceCounts();
+const statsReporter = new StatsReporter();
+let statsTimer: ReturnType<typeof setInterval> | undefined;
+
 chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
   // only the service worker: content scripts (sender.tab set) and other extensions are ignored
   if (sender.id !== chrome.runtime.id || sender.tab) return;
@@ -139,6 +151,7 @@ function onSpeech(r: Relay, event: RelayAudio): void {
   const c = capture;
   if (!c || !settings || settings.audioMode !== 'translated' || !r.ready || !r.voice) return;
   if (event.data === undefined) return; // skipped or failed: nothing to play
+  resumeAudio(c);
   const data = event.data;
   const gen = voiceGeneration;
   const ctx = c.ctx;
@@ -152,6 +165,7 @@ function onSpeech(r: Relay, event: RelayAudio): void {
       let at = clips.length;
       while (at > 0 && (clips[at - 1] as Clip).id > event.id) at--;
       clips.splice(at, 0, { id: event.id, buffer, receivedAt });
+      clipCounts.received++;
       dropClips(clipsToDrop(clips.length)); // staying live: the oldest waiting clip goes first
       playNext();
     } catch {
@@ -161,8 +175,14 @@ function onSpeech(r: Relay, event: RelayAudio): void {
 }
 
 function dropClips(n: number): void {
-  for (const clip of clips.splice(0, n)) timing.onDropped(clip.id);
+  for (const clip of clips.splice(0, n)) {
+    clipCounts.drop('backlog');
+    timing.onDropped(clip.id);
+  }
 }
+
+/** End of the clip playing on the audio clock, for the queue length. */
+let playingUntil = 0;
 
 /** Starts the next clip when none is playing, at normal speed, dropping the oldest beyond three. */
 function playNext(): void {
@@ -176,17 +196,26 @@ function playNext(): void {
   src.connect(c.ctx.destination);
   timing.onPlayStart(clip.id, Math.max(0, Math.round(performance.now() - clip.receivedAt)));
   playing = src;
+  playingUntil = c.ctx.currentTime + clip.buffer.duration;
+  clipCounts.started++;
   src.onended = () => {
     if (playing !== src) return;
     playing = null;
+    clipCounts.finished++;
     playNext();
   };
   src.start();
 }
 
+/** A context that is not running plays nothing and its clock stands still: ask it to run again. */
+function resumeAudio(c: Capture): void {
+  if (c.ctx.state === 'suspended') void c.ctx.resume().catch(() => undefined);
+}
+
 /** Clears the queues and cuts everything playing or scheduled (stop, error, language or mode change). */
 function stopVoice(): void {
   voiceGeneration++;
+  for (let n = clips.length + (playing ? 1 : 0); n > 0; n--) clipCounts.drop('reset');
   clips = [];
   scheduler.reset();
   timing.clear();
@@ -220,7 +249,8 @@ function onAudioFrame(r: Relay, data: ArrayBuffer): void {
 }
 
 function onStreamStart(r: Relay, id: number, sampleRate: number): void {
-  if (!streamOn(r)) return;
+  if (!streamOn(r) || !capture) return;
+  resumeAudio(capture);
   scheduler.start(id, sampleRate);
   // starts the next sentence as audio plays down and releases one whose audio_end never comes; runs only while there
   // is something to play
@@ -254,6 +284,43 @@ function playChunk(op: PlayOp): void {
 
 function reportTiming(t: SentenceTiming): void {
   report({ to: 'background', type: 'offscreenTiming', sessionId, timing: t });
+}
+
+// ---- what the player did (side view line and the relay's session_end log) ----
+
+function voiceStats(r: Relay): VoiceStats {
+  if (r.voiceStream) return scheduler.stats();
+  const now = capture?.ctx.currentTime ?? 0;
+  const queued = clips.reduce((s, c) => s + c.buffer.duration, playing ? Math.max(0, playingUntil - now) : 0);
+  return clipCounts.snapshot(queued * 1000);
+}
+
+/** Runs from the relay's `ready` with voice until the connection closes. */
+function startStats(r: Relay): void {
+  clearInterval(statsTimer);
+  statsReporter.reset();
+  scheduler.clearStats();
+  clipCounts.clear();
+  statsTimer = setInterval(() => sendStats(r, false), STATS_REPORT_MS);
+}
+
+/** To the service worker when the counts changed; to the relay at most every 10 s; both when `last`. */
+function sendStats(r: Relay, last: boolean): void {
+  const s = voiceStats(r);
+  const due = statsReporter.due(s, performance.now());
+  if (due.worker || last) report({ to: 'background', type: 'offscreenVoiceStats', sessionId, stats: s });
+  if ((due.relay || last) && r.ws.readyState === WebSocket.OPEN) r.ws.send(clientStatsMessage(s));
+}
+
+/** The connection ends: the last counts go out (after `stopVoice` counted what it cut), then they start again. */
+function finishStats(r: Relay): void {
+  if (statsTimer === undefined) return;
+  clearInterval(statsTimer);
+  statsTimer = undefined;
+  sendStats(r, true);
+  scheduler.clearStats();
+  clipCounts.clear();
+  statsReporter.reset();
 }
 
 async function start(id: string, streamId: string, s: Settings): Promise<void> {
@@ -379,6 +446,7 @@ function connect(): void {
       r.voiceStream = event.voiceStream;
       clearTimeout(r.readyTimer);
       applyGain();
+      if (r.voice) startStats(r);
       status('live');
       flush();
     } else if (event.type === 'error') {
@@ -389,6 +457,7 @@ function connect(): void {
     if (relay !== r) return;
     relay = null;
     stopVoice();
+    finishStats(r);
     applyGain();
     clearTimeout(r.readyTimer);
     onUnexpectedClose(r);
@@ -421,6 +490,7 @@ function closeRelay(): void {
   stopVoice();
   applyGain(); // no voice without a connection: the original is back at the user's volume
   if (!r) return;
+  finishStats(r); // before the close, so the relay still gets the last counts
   clearTimeout(r.readyTimer);
   r.ws.onopen = r.ws.onmessage = r.ws.onclose = null;
   if (r.ws.readyState === WebSocket.CONNECTING || r.ws.readyState === WebSocket.OPEN) r.ws.close(1000);
