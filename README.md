@@ -41,11 +41,14 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `SARVAM_API_KEY` | none | required; start-up fails when missing |
 | `SARVAM_STT_URL` | `wss://api.sarvam.ai/speech-to-text-realtime/ws` | overridable for tests |
 | `SARVAM_TRANSLATE_URL` | `https://api.sarvam.ai/translate` | overridable for tests |
-| `STT_MODEL` | `saaras:v4` | speech-to-text model |
-| `STT_STREAM_TYPE` | `balanced` | sent as `stream_type` |
-| `TRANSLATE_MODEL` | `mayura:v1` | primary translate model |
-| `TRANSLATE_MODE` | `code-mixed` | sent as `mode` only for `mayura` models |
-| `TRANSLATE_FALLBACK_MODEL` | `sarvam-translate:v1` | used when a language is outside the primary model's 11 |
+| `STT_MODEL` | `saaras:v4` (defaults file) | speech-to-text model; required |
+| `STT_STREAM_TYPE` | `balanced` (defaults file) | sent as `stream_type`; required |
+| `TRANSLATE_MODEL` | `mayura:v1` (defaults file) | primary translate model; required |
+| `TRANSLATE_MODE` | `code-mixed` (defaults file) | sent as `mode` with the primary model only; optional, empty or unset sends no `mode` |
+| `TRANSLATE_MAX_CHARS` | `1000` (defaults file) | primary model's input limit; required |
+| `TRANSLATE_LANGS` | 11 codes, see file (defaults file) | comma-separated language codes the primary model supports; required |
+| `TRANSLATE_FALLBACK_MODEL` | `sarvam-translate:v1` (defaults file) | used when the source or target is outside `TRANSLATE_LANGS`; required |
+| `TRANSLATE_FALLBACK_MAX_CHARS` | `2000` (defaults file) | fallback model's input limit; required |
 | `AUTH_DISABLED` | unset | `1` enables development users (sign-in is a later run) |
 | `USER_FREE_MINUTES` | `10` | free audio minutes per user, lifetime |
 | `DAILY_BUDGET_INR` | `200` | overall spend cap per UTC day |
@@ -54,6 +57,12 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `MAX_CONCURRENT` | `3` | simultaneous sessions |
 | `STT_INR_PER_MIN` | `0.49` | speech-to-text price |
 | `TRANSLATE_INR_PER_1K` | `2.0` | translate price per 1,000 characters |
+
+Model names and model-specific limits live only in the environment, never in code. The variables marked "defaults
+file" have no default in code: the committed, non-secret `server/defaults.env` supplies them, and `pnpm start` loads
+it with `node --env-file=defaults.env` (the path is relative to `server/`, which `pnpm --filter` uses as the working
+directory). A value already in the real environment wins over the file, so any of them can be overridden without
+editing it. A missing or empty required variable stops start-up with a message naming it.
 
 Usage is kept in memory (a `UsageStore` interface allows a database later), so it resets on restart.
 

@@ -19,6 +19,10 @@ Added:
 - Review fix: audio is capped to real time (3 s burst), empty frames are dropped, the allowance is checked per
   frame (`quota` at once), and a full upstream buffer ends the session.
 - Review fix: translated characters are metered when each attempt is sent (retries count), not after the response.
+- Model names and model-specific limits come only from the environment: `server/defaults.env` holds the non-secret
+  defaults (`start` loads it with `--env-file`), the relay has no model name in code, and new variables
+  `TRANSLATE_MAX_CHARS`, `TRANSLATE_FALLBACK_MAX_CHARS` and `TRANSLATE_LANGS` replace the hard-coded limits and
+  language set. Tests build their config from a shared test env with made-up model names.
 
 Next:
 - Chrome extension (`extension/`): tab audio capture, subtitle overlay.

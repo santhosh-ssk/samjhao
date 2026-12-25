@@ -6,8 +6,13 @@ export interface Config {
   readonly sttModel: string;
   readonly sttStreamType: string;
   readonly translateModel: string;
+  /** Sent as `mode` with the primary model only; empty means no `mode`. */
   readonly translateMode: string;
+  readonly translateMaxChars: number;
+  /** Language codes the primary translate model supports. */
+  readonly translateLangs: ReadonlySet<string>;
   readonly translateFallbackModel: string;
+  readonly translateFallbackMaxChars: number;
   readonly authDisabled: boolean;
   readonly userFreeMinutes: number;
   readonly dailyBudgetInr: number;
@@ -23,6 +28,26 @@ type Env = Record<string, string | undefined>;
 function str(env: Env, name: string, def: string): string {
   const v = env[name];
   return v === undefined || v === '' ? def : v;
+}
+
+function required(env: Env, name: string): string {
+  const v = env[name];
+  if (v === undefined || v.trim() === '') throw new Error(`${name} is required but not set`);
+  return v.trim();
+}
+
+function positiveInt(env: Env, name: string): number {
+  const n = Number(required(env, name));
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid number for ${name}: expected a positive integer`);
+  return n;
+}
+
+function langList(env: Env, name: string): ReadonlySet<string> {
+  const codes = required(env, name)
+    .split(',')
+    .map((c) => c.trim());
+  if (codes.some((c) => c === '')) throw new Error(`Invalid ${name}: expected comma-separated language codes`);
+  return new Set(codes);
 }
 
 function num(env: Env, name: string, def: number): number {
@@ -48,11 +73,14 @@ export function loadConfig(env: Env = process.env): Config {
     sarvamApiKey: key.trim(),
     sttUrl: str(env, 'SARVAM_STT_URL', 'wss://api.sarvam.ai/speech-to-text-realtime/ws'),
     translateUrl: str(env, 'SARVAM_TRANSLATE_URL', 'https://api.sarvam.ai/translate'),
-    sttModel: str(env, 'STT_MODEL', 'saaras:v4'),
-    sttStreamType: str(env, 'STT_STREAM_TYPE', 'balanced'),
-    translateModel: str(env, 'TRANSLATE_MODEL', 'mayura:v1'),
-    translateMode: str(env, 'TRANSLATE_MODE', 'code-mixed'),
-    translateFallbackModel: str(env, 'TRANSLATE_FALLBACK_MODEL', 'sarvam-translate:v1'),
+    sttModel: required(env, 'STT_MODEL'),
+    sttStreamType: required(env, 'STT_STREAM_TYPE'),
+    translateModel: required(env, 'TRANSLATE_MODEL'),
+    translateMode: (env['TRANSLATE_MODE'] ?? '').trim(),
+    translateMaxChars: positiveInt(env, 'TRANSLATE_MAX_CHARS'),
+    translateLangs: langList(env, 'TRANSLATE_LANGS'),
+    translateFallbackModel: required(env, 'TRANSLATE_FALLBACK_MODEL'),
+    translateFallbackMaxChars: positiveInt(env, 'TRANSLATE_FALLBACK_MAX_CHARS'),
     authDisabled: env['AUTH_DISABLED'] === '1',
     userFreeMinutes: num(env, 'USER_FREE_MINUTES', 10),
     dailyBudgetInr: num(env, 'DAILY_BUDGET_INR', 200),
