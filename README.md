@@ -4,8 +4,9 @@ Samjhao is a Chrome extension (Manifest V3, TypeScript) that sits over any web v
 live translated subtitles in Indian languages, pause-and-explain by voice, and a quiz. Live speech-to-text,
 translation and (later) speech all come from **Sarvam AI**. Built for the Sarvam Year-End Hackathon.
 
-This repository currently contains the **relay server** (`server/`), the only component that talks to Sarvam AI.
-The extension (`extension/`) is a later run.
+This repository contains the **relay server** (`server/`), the only component that talks to Sarvam AI, and the
+**Chrome extension** (`extension/`, see [Extension](#extension)), which captures tab audio, streams it to the relay and
+draws the subtitles.
 
 ## Architecture
 
@@ -106,3 +107,44 @@ leaves is already counted.
 
 Logs are single-line JSON on stdout (user id, target, seconds, rupees); never audio, transcript text or the key.
 `SIGTERM` closes all sessions (usage written) and exits.
+
+## Extension
+
+Manifest V3, TypeScript, bundled with esbuild; no runtime dependencies and no model names (the extension knows
+languages and the relay URL only). It holds no key: it talks only to the relay.
+
+Build and load:
+
+1. `pnpm install && pnpm build` (or `pnpm --filter @samjhao/extension build`). The extension is written to
+   `extension/dist/` (not committed); the build fails if a file the manifest names is missing.
+2. In Chrome 116 or later open `chrome://extensions`, turn on Developer mode, **Load unpacked** and pick
+   `extension/dist`. After a rebuild press the reload button on the extension's card.
+3. Start the relay (see [Run the relay locally](#run-the-relay-locally); `AUTH_DISABLED=1` is needed until sign-in).
+4. Open a page with a video, click the **Samjhao icon** in the toolbar (or press **Alt+Shift+S**). The icon's badge
+   shows `ON` while live; click it again to stop. The round launcher over the video opens a small panel with
+   Start/Stop, subtitle language, subtitle size, "Original volume", status and remaining free minutes.
+
+Chrome lets an extension capture a tab only after it was invoked on that tab, so the first start on a tab must come
+from the toolbar icon or the shortcut; after that the panel's Start button also works.
+
+Settings (`chrome.storage.local`, also on the extension's Options page): relay URL (default `ws://localhost:8787`,
+with a "Test connection" button that calls `/healthz`), dev user name (sent as `devUser`), subtitle language (default
+Hindi), subtitle size. Changing the language while live reconnects to the relay with the new target and keeps the
+capture. The tab stays audible while captured; "Original volume" sets its level (this is what voice dubbing will use).
+
+Parts: the service worker (`background.ts`) starts and stops sessions and keeps their state in
+`chrome.storage.session`; the offscreen document (`offscreen.ts`, `pcm-worklet.ts`) owns the tab audio and the
+WebSocket, resampling to 16 kHz mono and sending 3,200-byte frames after `ready` (never more than 2 s held); the
+content script (`content.ts`, `ui.ts`) draws the launcher, panel and subtitles inside one closed shadow root, and
+moves inside a fullscreen element when the page goes fullscreen (players that fullscreen the bare `<video>` element,
+rather than a container as YouTube does, show no overlay in fullscreen: nothing can be drawn inside a `<video>`).
+Videos inside iframes are not handled yet. Only one tab is captured at a time. The extension
+makes no network calls other than the WebSocket to the relay (and the Options page's health check), and sends nothing
+about the page.
+
+Placeholders, both marked "coming soon": **Sketch** pauses the video and lays a translucent board over it (drawing on
+the paused video to ask for an explanation comes later); **Side view** opens Chrome's side panel with empty
+Transcript, Explain and Quiz sections.
+
+Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings, the language list and the
+built manifest; the extension itself is loaded and tried in Chrome on the host.
