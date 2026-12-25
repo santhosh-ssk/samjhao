@@ -43,3 +43,22 @@ legend { padding: 0; margin-bottom: 4px; }
 fieldset label { flex-direction: row; align-items: center; gap: 4px; }
 .row { display: flex; gap: 12px; align-items: center; }
 :focus-visible { outline: 3px solid #ffd54a; outline-offset: 2px; }
+[hidden] { display: none !important; }
+a { color: #ffd54a; }
+
+/* side view */
+.panel-header { display: flex; flex-direction: column; gap: 4px; }
+.panel-header .row { justify-content: space-between; }
+button.stop { background: #ff6b6b; border-color: #ff6b6b; }
+button:disabled { opacity: 0.5; cursor: default; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.25); }
+.tabs [role="tab"], button.choice {
+  background: transparent;
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  font-weight: 400;
+}
+.tabs [role="tab"] { border-width: 0 0 3px; border-color: transparent; border-radius: 6px 6px 0 0; padding: 6px 8px; }
+.tabs [role="tab"][aria-selected="true"] { border-bottom-color: #ffd54a; font-weight: 700; }
+button.choice[aria-pressed="true"] { background: #fff; color: #111; }
+input[type="range"] { accent-color: #ffd54a; }

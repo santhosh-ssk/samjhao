@@ -3,8 +3,8 @@ import {
   AUTO_LANG,
   httpBase,
   isDevUser,
-  isRelayUrl,
   loadSettings,
+  relayUrlError,
   sameLanguage,
   saveSettings,
   type Settings,
@@ -53,18 +53,19 @@ async function save(patch: Partial<Settings>): Promise<void> {
   savedTimer = setTimeout(() => (saved.textContent = ''), 1_500);
 }
 
-function textField(input: HTMLInputElement, valid: (v: string) => boolean, key: 'relayUrl' | 'devUser'): void {
+/** `problem` gives the reason a value is not valid, or null when it is. */
+function textField(input: HTMLInputElement, problem: (v: string) => string | null, key: 'relayUrl' | 'devUser'): void {
   input.addEventListener('change', () => {
     const v = input.value.trim();
-    const ok = valid(v);
-    input.setAttribute('aria-invalid', String(!ok));
-    if (ok) void save({ [key]: v });
-    else saved.textContent = 'Not saved: check the highlighted field';
+    const why = problem(v);
+    input.setAttribute('aria-invalid', String(why !== null));
+    if (why === null) void save({ [key]: v });
+    else saved.textContent = `Not saved: ${why}`;
   });
 }
 
-textField(relayUrl, isRelayUrl, 'relayUrl');
-textField(devUser, isDevUser, 'devUser');
+textField(relayUrl, relayUrlError, 'relayUrl');
+textField(devUser, (v) => (isDevUser(v) ? null : 'The dev user name may use letters, digits, - and _, up to 40.'), 'devUser');
 sourceLang.addEventListener('change', () => void save({ sourceLang: sourceLang.value }));
 targetLang.addEventListener('change', () => void save({ targetLang: targetLang.value }));
 for (const r of sizes) r.addEventListener('change', () => r.checked && void save({ subtitleSize: r.value as SubtitleSize }));
@@ -75,8 +76,9 @@ testBtn.addEventListener('click', () => void testConnection());
  * still means the relay is reachable. */
 async function testConnection(): Promise<void> {
   const url = relayUrl.value.trim();
-  if (!isRelayUrl(url)) {
-    testResult.textContent = 'Enter a ws:// or wss:// URL first';
+  const why = relayUrlError(url);
+  if (why !== null) {
+    testResult.textContent = why;
     return;
   }
   const health = `${httpBase(url)}/healthz`;

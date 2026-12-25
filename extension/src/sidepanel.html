@@ -9,18 +9,67 @@
   </head>
   <body>
     <main>
-      <h1>Samjhao</h1>
-      <section aria-labelledby="h-transcript">
-        <h2 id="h-transcript">Transcript</h2>
-        <p class="muted">Coming soon: the full transcript and translation of this video.</p>
+      <header class="panel-header">
+        <div class="row">
+          <h1>Samjhao</h1>
+          <button id="action" type="button">Start</button>
+        </div>
+        <p id="status" role="status">Off</p>
+        <p id="remaining" class="muted" hidden></p>
+      </header>
+
+      <div class="tabs" role="tablist" aria-label="Samjhao">
+        <button id="tab-settings" role="tab" type="button" aria-selected="true" aria-controls="panel-settings" tabindex="0">Settings</button>
+        <button id="tab-sketch" role="tab" type="button" aria-selected="false" aria-controls="panel-sketch" tabindex="-1">Sketch</button>
+        <button id="tab-transcript" role="tab" type="button" aria-selected="false" aria-controls="panel-transcript" tabindex="-1">Transcript</button>
+        <button id="tab-explain" role="tab" type="button" aria-selected="false" aria-controls="panel-explain" tabindex="-1">Explain</button>
+        <button id="tab-quiz" role="tab" type="button" aria-selected="false" aria-controls="panel-quiz" tabindex="-1">Quiz</button>
+      </div>
+
+      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0" class="stack">
+        <label>
+          Spoken language
+          <select id="sourceLang"></select>
+        </label>
+        <label>
+          Subtitles in
+          <select id="targetLang" aria-describedby="sameHint"></select>
+        </label>
+        <p id="sameHint" class="muted" hidden>Same language: subtitles will be a transcript.</p>
+        <div>
+          <p id="sizeLabel">Subtitle size</p>
+          <div class="row" role="group" aria-labelledby="sizeLabel">
+            <button type="button" class="choice" data-size="small" aria-pressed="false">Small</button>
+            <button type="button" class="choice" data-size="medium" aria-pressed="false">Medium</button>
+            <button type="button" class="choice" data-size="large" aria-pressed="false">Large</button>
+          </div>
+        </div>
+        <label>
+          <span>Original volume <output id="volumeOut">100%</output></span>
+          <input id="volume" type="range" min="0" max="100" step="1" />
+        </label>
+        <p class="muted">Relay address and dev user name: <a id="options" href="options.html">Samjhao settings page</a></p>
       </section>
-      <section aria-labelledby="h-explain">
-        <h2 id="h-explain">Explain</h2>
-        <p class="muted">Coming soon: pause the video and ask Samjhao to explain, by voice.</p>
+
+      <section id="panel-sketch" role="tabpanel" aria-labelledby="tab-sketch" tabindex="0" hidden>
+        <h2>Sketch</h2>
+        <p>Sketch: draw on a snapshot of the paused video and ask Samjhao to explain it.</p>
+        <p class="muted">Coming soon</p>
       </section>
-      <section aria-labelledby="h-quiz">
-        <h2 id="h-quiz">Quiz</h2>
-        <p class="muted">Coming soon: a short quiz on what you watched.</p>
+      <section id="panel-transcript" role="tabpanel" aria-labelledby="tab-transcript" tabindex="0" hidden>
+        <h2>Transcript</h2>
+        <p>Transcript: the full transcript and translation of this video, as it plays.</p>
+        <p class="muted">Coming soon</p>
+      </section>
+      <section id="panel-explain" role="tabpanel" aria-labelledby="tab-explain" tabindex="0" hidden>
+        <h2>Explain</h2>
+        <p>Explain: pause the video and ask Samjhao, by voice, to explain what was just said.</p>
+        <p class="muted">Coming soon</p>
+      </section>
+      <section id="panel-quiz" role="tabpanel" aria-labelledby="tab-quiz" tabindex="0" hidden>
+        <h2>Quiz</h2>
+        <p>Quiz: a short quiz on what you watched.</p>
+        <p class="muted">Coming soon</p>
       </section>
     </main>
   </body>

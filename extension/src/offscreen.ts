@@ -11,6 +11,8 @@ const RECONNECT_MS = 1_000;
  */
 const SEND_WHILE_BUFFERED_BELOW = 12_800;
 const MAX_QUEUED_FRAMES = 14;
+/** A relay that opens the socket but sends no `ready` within this long ends the session. */
+const READY_TIMEOUT_MS = 10_000;
 
 interface Capture {
   stream: MediaStream;
@@ -26,17 +28,22 @@ interface Relay {
   ws: WebSocket;
   opened: boolean;
   ready: boolean;
+  readyTimer?: ReturnType<typeof setTimeout>;
 }
 
 let capture: Capture | null = null;
 let relay: Relay | null = null;
 let settings: Settings | null = null;
+/** The service worker's id for the current session, echoed in every message so it can drop late ones. */
+let sessionId = '';
 let reconnectUsed = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 /** Bumped by every start and teardown so an older, still-running start gives up. */
 let generation = 0;
 
-chrome.runtime.onMessage.addListener((msg: unknown, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
+  // only the service worker: content scripts (sender.tab set) and other extensions are ignored
+  if (sender.id !== chrome.runtime.id || sender.tab) return;
   if (!isMessageTo(msg, 'offscreen')) return;
   handle(msg);
   sendResponse({ ok: true });
@@ -45,7 +52,7 @@ chrome.runtime.onMessage.addListener((msg: unknown, _sender, sendResponse) => {
 function handle(msg: ToOffscreen): void {
   switch (msg.type) {
     case 'start':
-      void start(msg.streamId, msg.settings);
+      void start(msg.sessionId, msg.streamId, msg.settings);
       break;
     case 'stop':
       teardown();
@@ -63,16 +70,17 @@ function handle(msg: ToOffscreen): void {
         clearTimeout(reconnectTimer);
         closeRelay();
         reconnectUsed = false;
-        report({ to: 'background', type: 'offscreenStatus', state: 'starting' });
+        status('starting');
         connect();
       }
       break;
   }
 }
 
-async function start(streamId: string, s: Settings): Promise<void> {
+async function start(id: string, streamId: string, s: Settings): Promise<void> {
   teardown();
   const gen = ++generation;
+  sessionId = id;
   settings = { ...s };
   reconnectUsed = false;
   if (!isRelayUrl(s.relayUrl)) return fail(LOCAL_CODES.badRelayUrl);
@@ -88,44 +96,41 @@ async function start(streamId: string, s: Settings): Promise<void> {
     if (gen === generation) fail(LOCAL_CODES.captureFailed);
     return;
   }
-  const ctx = new AudioContext();
+  if (gen !== generation) return release(stream, null);
+  // Any throw while the audio graph is built releases the stream and ends the session with an error.
+  let ctx: AudioContext | null = null;
+  let c: Capture;
   try {
+    ctx = new AudioContext();
     await ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+    if (gen !== generation) return release(stream, ctx);
+    const resampler = new Resampler(ctx.sampleRate);
+    // Capturing mutes the tab; play it back through a gain node so it stays audible (the "Original volume").
+    const source = ctx.createMediaStreamSource(stream);
+    const gain = ctx.createGain();
+    gain.gain.value = s.originalVolume;
+    source.connect(gain).connect(ctx.destination);
+    // The worklet outputs silence; connecting it keeps it processing.
+    const worklet = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+    source.connect(worklet);
+    worklet.connect(ctx.destination);
+    c = { stream, ctx, gain, source, worklet, resampler, queue: new FrameQueue(MAX_QUEUED_FRAMES) };
   } catch {
     release(stream, ctx);
     if (gen === generation) fail(LOCAL_CODES.captureFailed);
     return;
   }
-  if (gen !== generation) return release(stream, ctx);
-  let resampler: Resampler;
-  try {
-    resampler = new Resampler(ctx.sampleRate);
-  } catch {
-    release(stream, ctx);
-    return fail(LOCAL_CODES.captureFailed);
-  }
 
-  // Capturing mutes the tab; play it back through a gain node so it stays audible (the "Original volume").
-  const source = ctx.createMediaStreamSource(stream);
-  const gain = ctx.createGain();
-  gain.gain.value = s.originalVolume;
-  source.connect(gain).connect(ctx.destination);
-  // The worklet outputs silence; connecting it keeps it processing.
-  const worklet = new AudioWorkletNode(ctx, 'pcm', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
-  source.connect(worklet);
-  worklet.connect(ctx.destination);
-
-  const c: Capture = { stream, ctx, gain, source, worklet, resampler, queue: new FrameQueue(MAX_QUEUED_FRAMES) };
-  worklet.port.onmessage = (e: MessageEvent<Float32Array[]>) => onAudio(c, e.data);
+  c.worklet.port.onmessage = (e: MessageEvent<Float32Array[]>) => onAudio(c, e.data);
   for (const track of stream.getTracks()) {
     track.addEventListener('ended', () => {
       if (capture !== c) return;
       teardown();
-      report({ to: 'background', type: 'offscreenStatus', state: 'ended' });
+      status('ended');
     });
   }
   capture = c;
-  void ctx.resume().catch(() => undefined);
+  void c.ctx.resume().catch(() => undefined);
   connect();
 }
 
@@ -162,6 +167,9 @@ function connect(): void {
     if (relay !== r) return;
     r.opened = true;
     ws.send(JSON.stringify({ type: 'auth', devUser: s.devUser }));
+    r.readyTimer = setTimeout(() => {
+      if (relay === r && !r.ready) fail(LOCAL_CODES.relayNoAnswer);
+    }, READY_TIMEOUT_MS);
   };
   ws.onmessage = (e: MessageEvent) => {
     if (relay !== r || typeof e.data !== 'string') return;
@@ -170,7 +178,8 @@ function connect(): void {
     forward(event);
     if (event.type === 'ready') {
       r.ready = true;
-      report({ to: 'background', type: 'offscreenStatus', state: 'live' });
+      clearTimeout(r.readyTimer);
+      status('live');
       flush();
     } else if (event.type === 'error') {
       fail(event.code);
@@ -179,6 +188,7 @@ function connect(): void {
   ws.onclose = () => {
     if (relay !== r) return;
     relay = null;
+    clearTimeout(r.readyTimer);
     onUnexpectedClose(r);
   };
 }
@@ -188,7 +198,7 @@ function onUnexpectedClose(r: Relay): void {
   if (!capture) return;
   if (!reconnectUsed) {
     reconnectUsed = true;
-    report({ to: 'background', type: 'offscreenStatus', state: 'starting' });
+    status('starting');
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
       connect();
@@ -200,13 +210,14 @@ function onUnexpectedClose(r: Relay): void {
 
 function fail(code: string): void {
   teardown();
-  report({ to: 'background', type: 'offscreenStatus', state: 'error', code });
+  status('error', code);
 }
 
 function closeRelay(): void {
   const r = relay;
   relay = null;
   if (!r) return;
+  clearTimeout(r.readyTimer);
   r.ws.onopen = r.ws.onmessage = r.ws.onclose = null;
   if (r.ws.readyState === WebSocket.CONNECTING || r.ws.readyState === WebSocket.OPEN) r.ws.close(1000);
 }
@@ -228,13 +239,17 @@ function teardown(): void {
   release(c.stream, c.ctx);
 }
 
-function release(stream: MediaStream, ctx: AudioContext): void {
+function release(stream: MediaStream, ctx: AudioContext | null): void {
   for (const t of stream.getTracks()) t.stop();
-  void ctx.close().catch(() => undefined);
+  void ctx?.close().catch(() => undefined);
 }
 
 function forward(event: RelayEvent): void {
-  report({ to: 'background', type: 'offscreenRelay', event });
+  report({ to: 'background', type: 'offscreenRelay', sessionId, event });
+}
+
+function status(state: 'starting' | 'live' | 'error' | 'ended', code?: string): void {
+  report({ to: 'background', type: 'offscreenStatus', sessionId, state, ...(code === undefined ? {} : { code }) });
 }
 
 function report(msg: ToBackground): void {
