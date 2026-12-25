@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, buildRelayUrl, httpBase, mergeSettings, sameLanguage } from '../src/settings.js';
+import {
+  DEFAULT_SETTINGS,
+  buildRelayUrl,
+  httpBase,
+  isRelayUrl,
+  mergeSettings,
+  relayUrlError,
+  sameLanguage,
+} from '../src/settings.js';
 
 test('defaults', () => {
   assert.deepEqual(mergeSettings(undefined), {
@@ -10,7 +18,6 @@ test('defaults', () => {
     devUser: 'anonymous',
     subtitleSize: 'medium',
     originalVolume: 1,
-    barCollapsed: false,
   });
   assert.deepEqual(mergeSettings(null), DEFAULT_SETTINGS);
   assert.deepEqual(mergeSettings('nonsense'), DEFAULT_SETTINGS);
@@ -25,7 +32,6 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
-      barCollapsed: true,
     }),
     {
       relayUrl: 'wss://relay.example.org',
@@ -34,7 +40,6 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
-      barCollapsed: true,
     },
   );
 });
@@ -72,7 +77,6 @@ test('invalid values fall back to their default', () => {
       devUser: 'has space',
       subtitleSize: 'huge',
       originalVolume: Number.NaN,
-      barCollapsed: 'yes',
     }),
     DEFAULT_SETTINGS,
   );
@@ -85,12 +89,48 @@ test('volume is clamped to 0..1', () => {
   assert.equal(mergeSettings({ originalVolume: -1 }).originalVolume, 0);
 });
 
-test('barCollapsed: only a boolean is kept, anything else falls back to false', () => {
-  assert.equal(mergeSettings({ barCollapsed: true }).barCollapsed, true);
-  assert.equal(mergeSettings({ barCollapsed: false }).barCollapsed, false);
-  assert.equal(mergeSettings({ barCollapsed: 1 }).barCollapsed, false);
-  assert.equal(mergeSettings({ barCollapsed: 'true' }).barCollapsed, false);
-  assert.equal(mergeSettings({}).barCollapsed, false);
+test('a stored key the extension no longer has is dropped', () => {
+  assert.deepEqual(mergeSettings({ removedSetting: true }), DEFAULT_SETTINGS);
+});
+
+test('relay URL: wss:// anywhere, ws:// only for localhost, 127.0.0.1 and [::1]', () => {
+  for (const ok of [
+    'ws://localhost:8787',
+    'ws://localhost',
+    'ws://127.0.0.1:8787',
+    'ws://[::1]:8787',
+    'wss://relay.example.org',
+    'wss://relay.example.org/',
+    'wss://192.168.1.5:8787',
+  ]) {
+    assert.equal(relayUrlError(ok), null, ok);
+    assert.equal(isRelayUrl(ok), true, ok);
+  }
+  for (const bad of [
+    'ws://192.168.1.5',
+    'ws://192.168.1.5:8787',
+    'ws://relay.example.org',
+    'ws://localhost.example.org',
+    'ws://127.0.0.2',
+    'ws://10.0.0.1:8787',
+    'http://localhost:8787',
+    'https://relay.example.org',
+    'wss://relay.example.org/?a=1',
+    'wss://relay.example.org/#x',
+    'wss://user:pw@relay.example.org',
+    'not a url',
+    '',
+  ]) {
+    assert.notEqual(relayUrlError(bad), null, bad);
+    assert.equal(isRelayUrl(bad), false, bad);
+  }
+  assert.equal(relayUrlError(42), 'Enter the relay address.');
+  assert.match(relayUrlError('ws://192.168.1.5') ?? '', /not encrypted.*wss:\/\//);
+});
+
+test('a stored ws:// relay URL on another host falls back to the default', () => {
+  assert.equal(mergeSettings({ relayUrl: 'ws://192.168.1.5:8787' }).relayUrl, DEFAULT_SETTINGS.relayUrl);
+  assert.equal(mergeSettings({ relayUrl: 'ws://[::1]:9000' }).relayUrl, 'ws://[::1]:9000');
 });
 
 test('httpBase maps ws to http and wss to https', () => {

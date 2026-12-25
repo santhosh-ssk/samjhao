@@ -151,10 +151,12 @@ const MESSAGES: Record<string, string> = {
   stt_unavailable: 'Speech service not available right now — try again later',
   bad_target: 'The relay does not support this language',
   bad_source: "That spoken language isn't supported. Try Auto-detect.",
-  not_invoked: 'Click the Samjhao icon in the toolbar (or press Alt+Shift+S) to start on this tab.',
+  not_invoked: "Click the Samjhao icon in the toolbar (or press Alt+Shift+S) on the video's tab to start.",
+  cant_run: "Samjhao can't run on this page.",
   capture_failed: "Could not capture this tab's audio",
   relay_unreachable: 'Relay not reachable — is it running?',
   relay_closed: 'Lost the connection to the relay',
+  relay_no_answer: 'Relay did not answer',
   bad_relay_url: 'The relay URL in Settings is not valid',
 };
 
