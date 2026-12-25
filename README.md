@@ -58,11 +58,15 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `TTS_URL` | `https://api.sarvam.ai/text-to-speech` | overridable for tests |
 | `TTS_CODEC` | `mp3` | `mp3` (sent to clients as `audio/mpeg`) or `wav` (`audio/wav`) |
 | `TTS_SAMPLE_RATE` | `22050` | one of 8000, 16000, 22050, 24000, 32000, 44100, 48000 |
-| `TTS_PACE` | `1.0` | 0.5 to 2.0; the base pace, raised by the relay when sentences wait (see below) |
+| `TTS_PACE` | `1.0` | 0.5 to 2.0 and not above `TTS_PACE_MAX`; the base pace, raised by the relay to fit the speaker's time and when sentences wait (see below) |
+| `TTS_PACE_MAX` | `1.5` | 1.0 to 2.0; the highest pace the relay asks for |
+| `TTS_CHARS_PER_SEC` | `14` | 5 to 40; starting estimate of spoken characters per second at pace 1.0, which each session then learns from its streamed audio |
 | `TTS_STREAMING` | `1` | `1` streams speech from the HTTP stream endpoint as it is made; `0` is the whole-clip call (`audio` messages) |
 | `TTS_STREAM_URL` | `https://api.sarvam.ai/text-to-speech/stream` | overridable for tests |
 | `TTS_STREAM_SAMPLE_RATE` | `24000` | PCM rate asked of the stream endpoint (and of its whole-clip fallback): 8000, 16000, 22050 or 24000 |
 | `STT_SILENCE_MS` | unset | optional integer 200 to 2000, sent as `silence_duration_ms` on the speech-to-text connection; unset sends nothing (the service default) |
+| `SEGMENT_CLAUSE_MIN_CHARS` | `45` | integer 20 to 200: shortest piece cut at a clause mark; `0` switches clause cutting off (round 2's cutting) |
+| `SEGMENT_MAX_WAIT_MS` | `6000` | integer 2000 to 20000: words pending longer than this are cut (see below); `0` switches the wait limit off |
 | `TTS_INR_PER_1K` | `3.0` | text-to-speech price per 1,000 characters |
 | `AUTH_DISABLED` | unset | `1` enables development users (sign-in is a later run) |
 | `USER_FREE_MINUTES` | `10` | free audio minutes per user, lifetime |
@@ -98,6 +102,10 @@ Client to relay:
    Frames over 16,000 bytes are dropped and empty frames are ignored. Audio is capped to real time: after `ready`,
    at most the elapsed time plus a 3-second burst is forwarded, and frames beyond that are dropped (counted, not
    metered). A frame that would pass the user's allowance ends the session with `quota` at once.
+3. Optional text JSON `{"type":"client_stats","voice":{"received":n,"started":n,"finished":n,"dropped":n,"queuedMs":n}}`
+   after `ready`: what the client's player did with the speech. The relay keeps the last valid one (five non-negative
+   numbers, at most 2,048 bytes) only to log it in `session_end`, and never acts on it. Any other text message, or a
+   malformed one, is ignored and does not close the session.
 
 Relay to client (text JSON):
 
@@ -105,19 +113,27 @@ Relay to client (text JSON):
 |---|---|
 | `{"type":"ready","userId","remainingSeconds","voice","voiceStream"}` | speech socket is open; start sending audio. `voice` is `true` only when `voice=1` was requested, `TTS_MODEL` is set and the target language is in `TTS_LANGS`; `voiceStream` is `true` when `voice` is and `TTS_STREAMING` is `1` |
 | `{"type":"partial","text","lang"}` | cumulative live transcript in the spoken language |
-| `{"type":"final","id","source":{"text","lang"},"translated":{"text","lang"}\|null,"translateMs"}` | one sentence; `id` rises by one, always in spoken order; `translated` is `null` when target is `en-IN` or equals the spoken language, or with `"error":"translate_failed"` |
+| `{"type":"final","id","part","source":{"text","lang"},"translated":{"text","lang"}\|null,"translateMs"}` | one piece of speech; `id` rises by one, always in spoken order; `part` is `"sentence"` (cut at an end mark, or the end of an utterance) or `"clause"` (cut inside a sentence: at a clause mark, after 240 characters or by the wait limit); `translated` is `null` when target is `en-IN` or equals the spoken language, or with `"error":"translate_failed"` |
 | `{"type":"audio","id","mime","data"}` or `{"type":"audio","id","error"}` | whole-clip speech (`voiceStream` false) for the final with the same `id`, only when `ready.voice` is `true`: `data` is base64 audio, `mime` is `audio/mpeg` or `audio/wav` (from `TTS_CODEC`); `error` is `tts_failed` or `skipped` |
 | `{"type":"audio_start","id","sampleRate"}` | streamed speech (`voiceStream` true) for the final with the same `id` begins; binary frames follow |
 | binary frame | 4-byte big-endian sentence `id`, then mono 16-bit little-endian PCM at `sampleRate`, always an even number of bytes (at least 2). Frames of two sentences may interleave; the `id` tells them apart |
-| `{"type":"audio_end","id"}` or `{"type":"audio_end","id","error"}` | no more frames for `id`; `error` is `tts_failed`, or `skipped` (then no `audio_start` was sent) |
-| `{"type":"timing","id","heardMs","translateMs","ttsFirstMs","ttsTotalMs"}` | delays of one sentence in ms on the relay's clock, after its `audio`/`audio_end` (after its `final` when it has no speech; then the `tts` fields are absent, as is `ttsFirstMs` when no audio byte came) |
+| `{"type":"audio_end","id"}` or `{"type":"audio_end","id","error"}` | no more frames for `id`; `error` is `tts_failed`, `skipped` (then no `audio_start` was sent) or `none`: the piece gets no speech (its shown text is not in the target language or it was not translated), sent after its `final` so a player never waits for it |
+| `{"type":"timing","id","heardMs","translateMs","ttsFirstMs","ttsTotalMs","pace","audioMs"}` | delays of one sentence in ms on the relay's clock, after its `audio`/`audio_end` (after its `final` when it has no speech; then the `tts` fields, `pace` and `audioMs` are absent, as is `ttsFirstMs` when no audio byte came). `pace` is the pace the speech was asked for; `audioMs` is the length of the streamed speech forwarded (absent for whole clips) |
 | `{"type":"usage","usedSeconds","remainingSeconds","sessionInr"}` | every 30 s and at session end |
 | `{"type":"error","code","message"}` | then the socket closes |
 
 Sentences are cut at end marks. A final without an end mark that is shorter than 40 characters is carried and joined
 to the next sentence; a carried fragment is released on its own 2.5 s clock (`carryFlushMs`) even while speech
-continues. Text without a sentence boundary is cut after 240 characters, at the last `, ` (when the piece is at least
-60 characters) or at a word boundary, so a speaker who does not pause is never held back.
+continues. Text without a sentence boundary is cut at its last clause mark (`,` `;` `:` or a dash `—`, `–`, ` - `)
+that is followed by whitespace and another word, when the piece up to it has at least `SEGMENT_CLAUSE_MIN_CHARS`
+characters and 4 words (so `1,000` or a trailing comma is no cut). A sentence shorter than 20 characters is not sent
+alone: it goes out with the following text at that text's first such clause mark or sentence end, whichever comes
+first. Text without a cut is still cut after 240 characters, at the last `, ` (when the piece is at least 60
+characters) or at a word boundary. Finally, when at least 8 words of the current utterance have been waiting longer
+than `SEGMENT_MAX_WAIT_MS` since the first of them was heard, they are cut at a word boundary leaving the newest 2
+words (the service still revises those); this is checked on every partial and on the relay's 5 s limit tick. Earlier
+words the service revises after a cut are followed by words, so no text is lost or sent twice. With
+`SEGMENT_CLAUSE_MIN_CHARS=0` and `SEGMENT_MAX_WAIT_MS=0` the cutting is exactly round 2's.
 
 Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.
@@ -142,16 +158,22 @@ whole-clip call for that sentence, asking for `linear16` at the same rate, and s
 `audio_end`; after bytes were forwarded there is no retry. A client that leaves aborts all requests in flight, and a
 client that falls more than 2 MB behind has the sentence cut off as `tts_failed`.
 
-Pace instead of pitch: when sentences wait, the relay asks for faster speech rather than the client playing faster
-(which raises the voice's pitch). The `pace` of each request follows the backlog when it is sent: nothing waiting →
-`TTS_PACE`, one waiting → `TTS_PACE` × 1.1, two or more → × 1.2, at most 2.0. This applies to both modes.
+Pace instead of pitch: the relay asks for faster speech rather than the client playing faster (which raises the
+voice's pitch). Fit to the speaker's time: for each piece it estimates the voice's length as characters ÷
+`charsPerSec` and asks for `pace` = that estimate ÷ the time the piece took to say (`heardMs`, at least 1.5 s), kept
+between `TTS_PACE` and `TTS_PACE_MAX`. The backlog when the request is sent then adds ×1.1 with one sentence waiting
+or ×1.2 with two or more, still at most `TTS_PACE_MAX`. This applies to both modes. `charsPerSec` starts at
+`TTS_CHARS_PER_SEC`; after each complete streamed synthesis the session updates it from the real length (PCM bytes ÷
+2 ÷ sample rate × the pace used) as a moving average with weight 0.3, kept within 5 to 40. Whole clips do not update
+it (their length is not known), so there the starting value is used throughout.
 
 Timing: per sentence, `heardMs` runs from the first partial that holds the sentence's first word to the moment the
 sentence is cut, `translateMs` is the translate call, `ttsFirstMs` is request sent to first audio byte and
 `ttsTotalMs` request sent to its end (a whole clip arrives at once, so both are equal there). The `session_end` log line
 adds the p50 and p95 of each stage (`heardP50Ms`, `heardP95Ms`, `translateP50Ms`, ..., `ttsTotalP95Ms`; absent with no
-sample) and counts `skipped`, `ttsFailed` and `upstream429` (429 answers from translate and text-to-speech). Numbers
-only, never text.
+sample) and counts `skipped`, `ttsFailed` and `upstream429` (429 answers from translate and text-to-speech), and,
+when the client sent `client_stats`, its last counts as `clientReceived`, `clientStarted`, `clientFinished`,
+`clientDropped` and `clientQueuedMs`. Numbers only, never text.
 
 Speech counts toward the rupee budgets, not toward a user's free minutes (those are audio seconds; speech length
 follows from the audio that was allowed).
@@ -207,18 +229,30 @@ Translated voice: with "Translated voice" the extension adds `&voice=1` to the r
 most 15% (never above your "Original volume"). Everything plays at normal speed; when it falls behind, the relay makes
 the speech itself faster. Streamed speech (`voiceStream: true`): sentences play in `id` order; each binary frame of the
 sentence playing is converted to floats and scheduled straight after the previous one (with a 0.12 s lead only when
-starting after silence), and frames of later sentences are held until their turn. A sentence ends with its
-`audio_end`, or 5 s after its last frame if that never comes; the next one's turn comes once less than 2 s of audio is
+starting after silence), and frames of later sentences are held until their turn. Ids need not start at 0 or follow
+each other: an id with no `audio_start` (such as a piece answered with `audio_end` `none`) holds nothing up, and a
+waiting sentence whose `audio_end` comes without any frame is done at once. A sentence ends with its
+`audio_end`, or 5 s after its last frame (or its turn, whichever is later) if that never comes; the next one's turn comes once less than 2 s of audio is
 still scheduled ahead (it then follows without a gap), so speech made faster than real time waits and counts toward
 the backlog. Beyond 3 sentences waiting the oldest waiting one is
 discarded, and held audio is capped at 60 s (oldest sentence first). Whole clips (`voiceStream: false`) are decoded and
 played one at a time in `id` order, the oldest waiting dropped beyond 3. Stop, an error, a language change or an audio
-change stop everything scheduled and clear the queues.
+change stop everything scheduled and clear the queues. When voice arrives while the audio context is suspended, the
+context is asked to resume.
+
+What the player did: per relay connection, the offscreen document counts sentences received, started, finished and
+dropped (with the reason: `backlog`, more than 3 waiting; `held_cap`, the 60 s cap; `reset`, cut by a stop or
+reconnect; `late_end`, released because its `audio_end` never came) and the audio queued ahead in seconds. It sends
+these to the service worker at most once a second while they change, and the side view shows them under the delay
+line: "Voice: 12 played · 1 dropped · 3.2 s queued" ("played" counts sentences played to their end; the reasons are in
+the line's tooltip). The same counts, without the reasons, go to the relay as `client_stats` at most every 10 s and
+when the connection is closed.
 
 While live, a small line under the status shows the median delays of the last 10 sentences: "Delay: listen 1.2 s ·
 translate 0.4 s · voice 0.6 s" (voice is the relay's `ttsFirstMs` plus the extension's queue time, first frame
-received to playback start; left out when there is no voice). The offscreen document sends these numbers to the
-service worker only, which keeps them in `chrome.storage.session` for the side view; no tab receives them. If voice was asked for but the
+received to playback start; left out when there is no voice). With clause cutting, "listen" is the time to each
+cut piece. The offscreen document sends these numbers, and the player's counts, to the service worker only, which
+keeps them in `chrome.storage.session` for the side view; no tab receives them. If voice was asked for but the
 relay says `voice: false`, the original stays at full volume and the status reads "Voice isn't available for
 Urdu; showing subtitles." (with the subtitle language's name). Audio (`audio`, `audio_*` and binary frames) goes only
 to the offscreen document, never to the page's content script; the service worker forwards to a tab only `ready`,
@@ -252,7 +286,8 @@ Protection against the page: a web page can make its content script send message
 only `getState` and `openSidePanel`, and writes no settings; the service worker answers only those from a tab, and only
 from the top frame of an active page (not one being prerendered or held in the back/forward cache; such a page asks
 again once it is shown). `start`, `stop` and `clearTranscript` are
-accepted only from the side view, offscreen events (`offscreenStatus`, `offscreenRelay`, `offscreenTiming`) only from
+accepted only from the side view, offscreen events (`offscreenStatus`, `offscreenRelay`, `offscreenTiming`,
+`offscreenVoiceStats`) only from
 the offscreen document, and the offscreen document
 listens only to the service worker. In-page handlers ignore events the page made up (`isTrusted` false). Each start has
 a random session id that the offscreen document echoes; late messages from an earlier session are dropped. A session
@@ -262,5 +297,7 @@ state again.
 Tests (`pnpm test`) cover the resampler, the subtitle state, the error messages, settings and relay URL rules, the
 message guard and session-id filter, the button's visibility, position and fade rules, the side view's status line,
 the relay message parser (including audio, streamed speech and timing), the voice rules (clip drop, original volume
-while the voice speaks), the streamed-speech scheduler (order, lead, missing `audio_end`, backlog, 60 s cap, reset),
+while the voice speaks), the streamed-speech scheduler (order, lead, missing `audio_end`, backlog, 60 s cap, reset,
+the first sentence after `ready`, ids with gaps, its counts and drop reasons), the voice counts (reporting rules,
+`client_stats`, stored values, the side view line),
 the frame parser and PCM conversion, the timing join and delay line, the transcript list (order, cap, clear, plain-text export), the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.

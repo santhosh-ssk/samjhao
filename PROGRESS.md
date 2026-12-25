@@ -80,11 +80,31 @@ Added:
   - Review fixes: the next streamed sentence starts only when under 2 s of audio is scheduled ahead (speech made
     faster than real time no longer piles up, and the backlog rule applies); a sentence cut off for a slow client ends
     as `tts_failed` on the fallback path too; `translateMs` uses the injected clock.
+- Voice round 3 (branch `agent/voice`), after a live test (English lecture to Tamil) showed 5-13 s lost waiting for
+  full stops, voice about twice as long as the speech, and no record of what the player dropped:
+  - Segmenter: cuts at the last clause mark (`,` `;` `:` or a dash, followed by another word) once the piece has
+    `SEGMENT_CLAUSE_MIN_CHARS` (45) characters and 4 words; a sentence under 20 characters goes out with the next
+    clause instead of waiting for the next full stop; a wait limit (`SEGMENT_MAX_WAIT_MS`, 6 s, 8 words) cuts leaving
+    the newest 2 words, checked on each partial and the limit tick. Injected clock. `0` switches either off;
+    `SEGMENT_CLAUSE_MIN_CHARS=0` gives round 2's cuts. `final` gains `part` (`clause` or `sentence`).
+  - Relay: the voice is fitted to the speaker's time: `pace` = estimated length (chars ÷ chars per second) ÷ the
+    piece's `heardMs` (at least 1.5 s), between `TTS_PACE` and `TTS_PACE_MAX` (1.5), backlog factor on top. Chars per
+    second starts at `TTS_CHARS_PER_SEC` (14) and is learned per session from the streamed audio (moving average,
+    weight 0.3, kept within 5-40). `timing` gains `pace` and `audioMs`. A piece without speech gets `audio_end`
+    `"error":"none"`. `client_stats` from the client is logged in `session_end` (numbers only) and otherwise ignored.
+  - Extension: the player counts received, started, finished and dropped (`backlog`, `held_cap`, `reset`,
+    `late_end`) and the queued audio; the side view shows "Voice: 12 played · 1 dropped · 3.2 s queued" and the
+    relay gets the counts every 10 s and at stop. First-sentence path reviewed: an `audio_end` without frames no
+    longer takes a place in the backlog, the missing-`audio_end` wait starts at a sentence's turn, and a suspended
+    audio context is resumed when voice arrives.
+  - Offline tests for all of it (the live fixture among them). Not yet tried against Sarvam or in a browser.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
 - Live test of streamed speech against Sarvam: confirm the stream answers raw `linear16` without a header, and read
   the delay line and `session_end` percentiles on real videos.
+- Live test of round 3: grade clause-cut translations on saved text (Tamil first) before a demo, and compare the
+  side view's "Voice" line with `session_end`'s `client*` fields.
 - Sign-in (replaces `AUTH_DISABLED` development users).
 - Pause-and-explain / quiz.
 - Persistent `UsageStore`.
