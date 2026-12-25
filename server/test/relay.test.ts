@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import WebSocket, { WebSocketServer } from 'ws';
 import { loadConfig } from '../src/config.js';
 import { startRelay } from '../src/index.js';
+import { testEnv } from './env.js';
 import { Session } from '../src/session.js';
 import { Limits, MemoryUsageStore } from '../src/usage.js';
 
@@ -109,13 +110,15 @@ const fastTimers = { authTimeoutMs: 150, meterIntervalMs: 60_000, limitCheckInte
 test('relay: auth, ready, partial, ordered finals, metering', async () => {
   const stt = await fakeStt();
   const tr = await fakeTranslate();
-  const config = loadConfig({
-    SARVAM_API_KEY: KEY,
-    SARVAM_STT_URL: stt.url,
-    SARVAM_TRANSLATE_URL: tr.url,
-    AUTH_DISABLED: '1',
-    PORT: '0',
-  });
+  const config = loadConfig(
+    testEnv({
+      SARVAM_API_KEY: KEY,
+      SARVAM_STT_URL: stt.url,
+      SARVAM_TRANSLATE_URL: tr.url,
+      AUTH_DISABLED: '1',
+      PORT: '0',
+    }),
+  );
   const store = new MemoryUsageStore();
   const relay = await startRelay({ config, store, timers: fastTimers, log: () => {} });
 
@@ -137,11 +140,11 @@ test('relay: auth, ready, partial, ordered finals, metering', async () => {
   assert.equal(stt.headers[0]?.['api-subscription-key'], KEY);
   const q = stt.queries[0]!;
   assert.equal(q.get('language_code'), 'en-IN');
-  assert.equal(q.get('model'), 'saaras:v4');
+  assert.equal(q.get('model'), 'stt-test');
   assert.equal(q.get('mode'), 'transcribe');
   assert.equal(q.get('sample_rate'), '16000');
   assert.equal(q.get('encoding'), 'linear16');
-  assert.equal(q.get('stream_type'), 'balanced');
+  assert.equal(q.get('stream_type'), 'stream-test');
   assert.deepEqual(stt.frames, [3200, 3200, 3200]);
 
   const seq = c.msgs.map((m) => (m['type'] === 'final' ? `final${m['id']}` : m['type']));
@@ -168,13 +171,15 @@ test('relay: auth, ready, partial, ordered finals, metering', async () => {
 test('relay: a carried fragment is released on its own clock during continuous speech', async () => {
   const stt = await fakeStt();
   const tr = await fakeTranslate();
-  const config = loadConfig({
-    SARVAM_API_KEY: KEY,
-    SARVAM_STT_URL: stt.url,
-    SARVAM_TRANSLATE_URL: tr.url,
-    AUTH_DISABLED: '1',
-    PORT: '0',
-  });
+  const config = loadConfig(
+    testEnv({
+      SARVAM_API_KEY: KEY,
+      SARVAM_STT_URL: stt.url,
+      SARVAM_TRANSLATE_URL: tr.url,
+      AUTH_DISABLED: '1',
+      PORT: '0',
+    }),
+  );
   const relay = await startRelay({ config, timers: { ...fastTimers, carryFlushMs: 200 }, log: () => {} });
   let stop = false;
   stt.onFrames(1, (ws) => {
@@ -209,7 +214,7 @@ test('relay: a carried fragment is released on its own clock during continuous s
 
 test('relay: quota error, bad target, auth_unavailable', async () => {
   const stt = await fakeStt();
-  const base = { SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, PORT: '0' };
+  const base = testEnv({ SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, PORT: '0' });
   const relay = await startRelay({
     config: loadConfig({ ...base, AUTH_DISABLED: '1', USER_FREE_MINUTES: '0.001' }),
     timers: fastTimers,
@@ -249,7 +254,7 @@ test('relay: quota error, bad target, auth_unavailable', async () => {
 const sum = (a: number[]): number => a.reduce((x, y) => x + y, 0);
 
 function base(stt: FakeStt, extra: Record<string, string> = {}): ReturnType<typeof loadConfig> {
-  return loadConfig({ SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, AUTH_DISABLED: '1', PORT: '0', ...extra });
+  return loadConfig(testEnv({ SARVAM_API_KEY: KEY, SARVAM_STT_URL: stt.url, AUTH_DISABLED: '1', PORT: '0', ...extra }));
 }
 
 test('relay: an upgrade request for // does not crash the relay', async () => {

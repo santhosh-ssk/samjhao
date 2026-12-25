@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConfig } from '../src/config.js';
+import { testEnv } from './env.js';
 import { Limits, MemoryUsageStore, costInr } from '../src/usage.js';
 
-const cfg = (extra: Record<string, string> = {}) => loadConfig({ SARVAM_API_KEY: 'test', ...extra });
+const cfg = (extra: Record<string, string> = {}) => loadConfig(testEnv({ SARVAM_API_KEY: 'test', ...extra }));
 const day = new Date('2026-12-25T10:00:00Z');
 
 test('costInr applies both rates', () => {

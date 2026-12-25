@@ -95,8 +95,8 @@ export function openStt(config: Config, params: SttParams, handlers: SttHandlers
   };
 }
 
-export function translateInputLimit(model: string): number {
-  return model.startsWith('mayura') ? 1000 : 2000;
+export function translateInputLimit(config: Config, model: string): number {
+  return model === config.translateModel ? config.translateMaxChars : config.translateFallbackMaxChars;
 }
 
 export interface TranslateResult {
@@ -116,15 +116,15 @@ export async function translate(
 ): Promise<TranslateResult> {
   const src = toTranslateCode(source);
   const tgt = toTranslateCode(target);
-  const model = pickTranslateModel(src, tgt, config.translateModel, config.translateFallbackModel);
-  const text = input.slice(0, translateInputLimit(model));
+  const model = pickTranslateModel(src, tgt, config.translateModel, config.translateFallbackModel, config.translateLangs);
+  const text = input.slice(0, translateInputLimit(config, model));
   const body: Record<string, string> = {
     input: text,
     source_language_code: src,
     target_language_code: tgt,
     model,
   };
-  if (model.startsWith('mayura')) body['mode'] = config.translateMode;
+  if (model === config.translateModel && config.translateMode !== '') body['mode'] = config.translateMode;
 
   for (let attempt = 0; ; attempt++) {
     onAttempt?.(text.length);
