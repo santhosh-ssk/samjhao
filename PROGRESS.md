@@ -61,9 +61,27 @@ Added:
     `chrome.storage.session` with Copy, Clear and "Jump to latest"; status line when voice is unavailable.
   - Tests added for the relay (fake speech endpoint) and for the extension's pure logic. The extension side is not
     tried in a browser yet.
+- Low-delay voice, round 2 (branch `agent/voice`):
+  - Relay: speech from Sarvam's HTTP stream endpoint as raw PCM (`TTS_STREAMING`, `TTS_STREAM_URL`,
+    `TTS_STREAM_SAMPLE_RATE`), forwarded as it arrives: `audio_start`, binary frames (4-byte id + even PCM),
+    `audio_end`; `ready.voiceStream`. 20 s / 8 s-without-a-byte timeouts; one whole-clip fallback (PCM, WAV header
+    stripped) when the stream fails before its first byte; no retry after bytes; client disconnect aborts requests.
+    Every attempt metered, fallback included. `TTS_STREAMING=0` keeps round 1's `audio` messages.
+  - Pace instead of pitch: the relay sets `pace` from its backlog (×1.1 with one waiting, ×1.2 with more, at most
+    2.0); the extension's faster playback rates are gone.
+  - Timing per sentence (`heardMs`, `translateMs`, `ttsFirstMs`, `ttsTotalMs`) as a `timing` message; session-end log
+    has p50/p95 per stage and counts of skipped, failed and 429. Optional `STT_SILENCE_MS`.
+  - Extension: pure streamed-speech scheduler (id order, 0.12 s lead after silence, 5 s release without `audio_end`,
+    backlog of 3, 60 s held cap) with a thin Web Audio layer in the offscreen document; the side view shows "Delay:
+    listen · translate · voice" from the last 10 sentences. Timing goes to the service worker and
+    `chrome.storage.session` only, never to a tab.
+  - Offline tests: fake chunked stream endpoint with injected delays and a hand-moved clock; scheduler, frame parser
+    and timing tests. Not yet tried against Sarvam or in a browser.
 
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
+- Live test of streamed speech against Sarvam: confirm the stream answers raw `linear16` without a header, and read
+  the delay line and `session_end` percentiles on real videos.
 - Sign-in (replaces `AUTH_DISABLED` development users).
 - Pause-and-explain / quiz.
 - Persistent `UsageStore`.
