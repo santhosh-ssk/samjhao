@@ -23,8 +23,17 @@ import {
   parseTranscript,
   type Transcript,
 } from './transcript.js';
+import { TIMING_KEY, addTiming, parseTiming, parseTimings } from './timing.js';
 
 const OFFSCREEN_URL = 'offscreen.html';
+/** Relay events a tab may see; speech (`audio`, `audio_start`, `audio_end`) and `timing` never go to a page. */
+const FORWARDED_TYPES: ReadonlySet<string> = new Set<ForwardedRelayEvent['type']>([
+  'ready',
+  'partial',
+  'final',
+  'usage',
+  'error',
+]);
 const PING_MS = 1_000;
 
 /**
@@ -219,6 +228,7 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
   }
   const sessionId = crypto.randomUUID();
   await setTranscript(emptyTranscript());
+  await chrome.storage.session.set({ [TIMING_KEY]: [] });
   // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
     ...IDLE,
@@ -352,12 +362,22 @@ function onMessage(
         const s = await getSession();
         if (!isCurrentSession(msg.sessionId, s.sessionId) || s.tabId === null || !isActive(s)) return;
         // speech is played in the offscreen document; neither it nor the transcript goes to a web page
-        if ((msg.event as { type: string }).type === 'audio') return;
+        if (!FORWARDED_TYPES.has((msg.event as { type: string }).type)) return;
         sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
         if (msg.event.type === 'ready') await setTranscript(onReady(await getTranscript()));
         else if (msg.event.type === 'final') await setTranscript(addFinal(await getTranscript(), msg.event));
         const patch = relayPatch(s, msg.event);
         if (patch) await setSession(patch);
+      });
+      return;
+    case 'offscreenTiming':
+      void serial(async () => {
+        const s = await getSession();
+        const t = parseTiming(msg.timing);
+        if (!t || !isCurrentSession(msg.sessionId, s.sessionId) || !isActive(s)) return;
+        // numbers only, for the side view: storage.session is not open to content scripts, and no tab is told
+        const got = await chrome.storage.session.get(TIMING_KEY);
+        await chrome.storage.session.set({ [TIMING_KEY]: addTiming(parseTimings(got[TIMING_KEY]), t) });
       });
       return;
   }
@@ -453,7 +473,7 @@ async function reset(): Promise<void> {
   await closeOffscreen();
   cached = null;
   transcript = null;
-  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY]);
+  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY]);
   await chrome.action.setBadgeText({ text: '' });
 }
 

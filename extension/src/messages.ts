@@ -1,4 +1,5 @@
 import type { AudioMode, Settings } from './settings.js';
+import { parseTiming, type SentenceTiming } from './timing.js';
 
 // ---- relay protocol (see README.md) ----
 
@@ -8,6 +9,8 @@ export interface RelayReady {
   remainingSeconds: number;
   /** The relay will send speech for this connection. */
   voice: boolean;
+  /** Speech comes streamed (`audio_start`, binary frames, `audio_end`) rather than as whole `audio` clips. */
+  voiceStream: boolean;
 }
 export interface RelayPartial {
   type: 'partial';
@@ -41,9 +44,37 @@ export interface RelayAudio {
   data?: string;
   error?: 'tts_failed' | 'skipped';
 }
-export type RelayEvent = RelayReady | RelayPartial | RelayFinal | RelayUsage | RelayError | RelayAudio;
-/** What may leave the offscreen document: speech is played there and never forwarded. */
-export type ForwardedRelayEvent = Exclude<RelayEvent, RelayAudio>;
+/** Streamed speech for the final with the same id begins: binary frames of 16-bit mono PCM at `sampleRate` follow. */
+export interface RelayAudioStart {
+  type: 'audio_start';
+  id: number;
+  sampleRate: number;
+}
+/** No more frames for `id`. */
+export interface RelayAudioEnd {
+  type: 'audio_end';
+  id: number;
+  error?: 'tts_failed' | 'skipped';
+}
+/** The relay's delays for one sentence (numbers only). */
+export interface RelayTiming extends SentenceTiming {
+  type: 'timing';
+}
+export type RelayEvent =
+  | RelayReady
+  | RelayPartial
+  | RelayFinal
+  | RelayUsage
+  | RelayError
+  | RelayAudio
+  | RelayAudioStart
+  | RelayAudioEnd
+  | RelayTiming;
+/**
+ * What may leave the offscreen document for a tab: speech is played there and never forwarded, and timing goes only
+ * to the service worker (as `offscreenTiming`), never to a page.
+ */
+export type ForwardedRelayEvent = Exclude<RelayEvent, RelayAudio | RelayAudioStart | RelayAudioEnd | RelayTiming>;
 
 /** Longest base64 audio accepted (about 12 MB of audio). */
 export const MAX_AUDIO_CHARS = 16_000_000;
@@ -70,6 +101,7 @@ export function parseRelayEvent(data: string): RelayEvent | null {
             userId: isStr(m.userId) ? m.userId : '',
             remainingSeconds: m.remainingSeconds,
             voice: m.voice === true,
+            voiceStream: m.voiceStream === true,
           }
         : null;
     case 'partial':
@@ -93,6 +125,19 @@ export function parseRelayEvent(data: string): RelayEvent | null {
         return { type: 'audio', id: m.id, mime: m.mime, data: m.data };
       }
       return m.error === 'tts_failed' || m.error === 'skipped' ? { type: 'audio', id: m.id, error: m.error } : null;
+    }
+    case 'audio_start':
+      return Number.isInteger(m.id) && isNum(m.sampleRate)
+        ? { type: 'audio_start', id: m.id as number, sampleRate: m.sampleRate }
+        : null;
+    case 'audio_end':
+      if (!Number.isInteger(m.id)) return null;
+      return m.error === 'tts_failed' || m.error === 'skipped'
+        ? { type: 'audio_end', id: m.id as number, error: m.error }
+        : { type: 'audio_end', id: m.id as number };
+    case 'timing': {
+      const t = parseTiming(m);
+      return t ? { type: 'timing', ...t } : null;
     }
     case 'usage':
       return isNum(m.remainingSeconds)
@@ -179,7 +224,8 @@ export type ToBackground =
       state: 'starting' | 'live' | 'error' | 'ended';
       code?: string;
     }
-  | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: ForwardedRelayEvent };
+  | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: ForwardedRelayEvent }
+  | { to: 'background'; type: 'offscreenTiming'; sessionId: string; timing: SentenceTiming };
 
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {

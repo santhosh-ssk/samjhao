@@ -8,7 +8,10 @@ test('ready carries the voice flag, false unless it is exactly true', () => {
     userId: 'u',
     remainingSeconds: 60,
     voice: true,
+    voiceStream: false,
   });
+  const streamed = parseRelayEvent('{"type":"ready","userId":"u","remainingSeconds":60,"voice":true,"voiceStream":true}');
+  assert.equal(streamed?.type === 'ready' && streamed.voiceStream, true);
   for (const v of ['false', '"yes"', '1', 'null']) {
     const e = parseRelayEvent(`{"type":"ready","userId":"u","remainingSeconds":60,"voice":${v}}`);
     assert.equal(e?.type === 'ready' && e.voice, false, v);
@@ -42,4 +45,27 @@ test('malformed audio messages are dropped', () => {
   }
   const huge = JSON.stringify({ type: 'audio', id: 1, mime: 'audio/wav', data: 'A'.repeat(MAX_AUDIO_CHARS + 1) });
   assert.equal(parseRelayEvent(huge), null);
+});
+
+test('streamed speech and timing messages', () => {
+  assert.deepEqual(parseRelayEvent('{"type":"audio_start","id":2,"sampleRate":24000}'), {
+    type: 'audio_start',
+    id: 2,
+    sampleRate: 24000,
+  });
+  assert.deepEqual(parseRelayEvent('{"type":"audio_end","id":2}'), { type: 'audio_end', id: 2 });
+  assert.deepEqual(parseRelayEvent('{"type":"audio_end","id":2,"error":"tts_failed"}'), {
+    type: 'audio_end',
+    id: 2,
+    error: 'tts_failed',
+  });
+  assert.deepEqual(parseRelayEvent('{"type":"audio_end","id":2,"error":"weird"}'), { type: 'audio_end', id: 2 });
+  for (const bad of ['{"type":"audio_start","id":2}', '{"type":"audio_start","id":1.5,"sampleRate":1}', '{"type":"audio_end"}']) {
+    assert.equal(parseRelayEvent(bad), null, bad);
+  }
+  assert.deepEqual(
+    parseRelayEvent('{"type":"timing","id":1,"heardMs":900,"translateMs":300,"ttsFirstMs":400,"ttsTotalMs":800,"text":"x"}'),
+    { type: 'timing', id: 1, heardMs: 900, translateMs: 300, ttsFirstMs: 400, ttsTotalMs: 800 },
+  );
+  assert.equal(parseRelayEvent('{"type":"timing","id":1,"heardMs":-1,"translateMs":3}'), null);
 });

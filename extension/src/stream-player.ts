@@ -1,0 +1,198 @@
+// Pure scheduling of streamed translated voice; offscreen.ts applies it to Web Audio. Sentences play in id order:
+// chunks of the sentence being played are scheduled back to back as they arrive, chunks of later ones are held until
+// their turn.
+
+/** Lead before the first chunk after silence, so the audio does not start late and click. */
+export const LEAD_S = 0.12;
+/** A sentence whose `audio_end` never comes ends this long after its last chunk (or its start, with no chunk). */
+export const END_WAIT_MS = 5_000;
+/** Sentences waiting behind the one playing; one more and the oldest waiting is discarded. */
+export const MAX_WAITING = 3;
+/** Audio held for later sentences, in seconds, in total; beyond it the oldest held sentence is discarded. */
+export const MAX_HELD_S = 60;
+
+/** One chunk to start at `at` on the audio clock. */
+export interface PlayOp {
+  id: number;
+  samples: Float32Array;
+  sampleRate: number;
+  at: number;
+}
+
+export interface SchedulerHooks {
+  /** Audio clock in seconds (`AudioContext.currentTime`). */
+  audioNow(): number;
+  /** Wall clock in ms. */
+  nowMs(): number;
+  play(op: PlayOp): void;
+  /** The first chunk of a sentence was scheduled: ms from its first chunk received to its playback start. */
+  onPlayStart?(id: number, queueMs: number): void;
+  /** A sentence was dropped without (all of) its audio being played. */
+  onDiscard?(id: number): void;
+}
+
+interface Sentence {
+  id: number;
+  sampleRate: number;
+  held: Float32Array[];
+  heldSamples: number;
+  ended: boolean;
+  /** Wall time of the start or the latest chunk, for the missing-`audio_end` release. */
+  lastAt: number;
+  firstChunkAt: number | undefined;
+  playing: boolean;
+}
+
+export class StreamScheduler {
+  private sentences = new Map<number, Sentence>();
+  private current: Sentence | null = null;
+  private nextTime = 0;
+
+  constructor(private readonly hooks: SchedulerHooks) {}
+
+  /** `audio_start`: a sentence is coming; it plays after every lower id. */
+  start(id: number, sampleRate: number): void {
+    if (this.sentences.has(id) || (this.current !== null && id < this.current.id)) return;
+    if (!Number.isFinite(sampleRate) || sampleRate < 3000 || sampleRate > 96000) return;
+    const s: Sentence = {
+      id,
+      sampleRate,
+      held: [],
+      heldSamples: 0,
+      ended: false,
+      lastAt: this.hooks.nowMs(),
+      firstChunkAt: undefined,
+      playing: false,
+    };
+    this.sentences.set(id, s);
+    if (this.current === null) this.advance();
+    // staying live matters more than completeness
+    const waiting = this.waiting();
+    while (waiting.length > MAX_WAITING) this.discard(waiting.shift()!);
+  }
+
+  /** One binary frame's PCM for sentence `id`. */
+  chunk(id: number, samples: Float32Array): void {
+    const s = this.sentences.get(id);
+    if (!s || s.ended || samples.length === 0) return;
+    const now = this.hooks.nowMs();
+    s.lastAt = now;
+    s.firstChunkAt ??= now;
+    if (s === this.current) {
+      this.schedule(s, samples);
+      return;
+    }
+    s.held.push(samples);
+    s.heldSamples += samples.length;
+    while (this.heldSeconds() > MAX_HELD_S) {
+      const oldest = this.waiting().find((w) => w.heldSamples > 0);
+      if (!oldest) break;
+      this.discard(oldest);
+    }
+  }
+
+  /** `audio_end` (with or without an error): no more audio for `id`. */
+  end(id: number): void {
+    const s = this.sentences.get(id);
+    if (!s) return;
+    s.ended = true;
+    if (s === this.current) this.finishCurrent();
+  }
+
+  /** Releases a current sentence whose `audio_end` did not come within `END_WAIT_MS` of its last chunk. */
+  tick(): void {
+    const s = this.current;
+    if (s && !s.ended && this.hooks.nowMs() - s.lastAt >= END_WAIT_MS) {
+      s.ended = true;
+      this.finishCurrent();
+    }
+  }
+
+  /** Stop, error, language or audio-mode change: forget everything (the caller stops the scheduled sources). */
+  reset(): void {
+    this.sentences.clear();
+    this.current = null;
+    this.nextTime = 0;
+  }
+
+  /** Nothing playing, held or expected. */
+  idle(): boolean {
+    return this.sentences.size === 0;
+  }
+
+  /** The id being played (for tests and the UI), or null. */
+  currentId(): number | null {
+    return this.current?.id ?? null;
+  }
+
+  /** Ids waiting behind the current one, in play order. */
+  waitingIds(): number[] {
+    return this.waiting().map((s) => s.id);
+  }
+
+  heldSeconds(): number {
+    let total = 0;
+    for (const s of this.sentences.values()) total += s.heldSamples / s.sampleRate;
+    return total;
+  }
+
+  private waiting(): Sentence[] {
+    return [...this.sentences.values()].filter((s) => s !== this.current).sort((a, b) => a.id - b.id);
+  }
+
+  private schedule(s: Sentence, samples: Float32Array): void {
+    const audioNow = this.hooks.audioNow();
+    // after silence (nothing scheduled ahead) start a little later; otherwise straight after the last chunk
+    const at = this.nextTime > audioNow ? this.nextTime : audioNow + LEAD_S;
+    this.nextTime = at + samples.length / s.sampleRate;
+    if (!s.playing) {
+      s.playing = true;
+      const waitedMs = this.hooks.nowMs() - (s.firstChunkAt ?? this.hooks.nowMs());
+      this.hooks.onPlayStart?.(s.id, Math.max(0, Math.round(waitedMs + (at - audioNow) * 1000)));
+    }
+    this.hooks.play({ id: s.id, samples, sampleRate: s.sampleRate, at });
+  }
+
+  private finishCurrent(): void {
+    const s = this.current;
+    if (s) this.sentences.delete(s.id);
+    this.current = null;
+    this.advance();
+  }
+
+  /** Makes the lowest waiting id current and schedules what it holds; repeats while that one has already ended. */
+  private advance(): void {
+    while (this.current === null) {
+      const next = this.waiting()[0];
+      if (!next) return;
+      this.current = next;
+      const held = next.held;
+      next.held = [];
+      next.heldSamples = 0;
+      for (const samples of held) this.schedule(next, samples);
+      if (next.ended) {
+        this.sentences.delete(next.id);
+        this.current = null;
+      }
+    }
+  }
+
+  private discard(s: Sentence): void {
+    this.sentences.delete(s.id);
+    this.hooks.onDiscard?.(s.id);
+  }
+}
+
+/** Little-endian 16-bit PCM to floats in [-1, 1). */
+export function int16ToFloat32(pcm: DataView): Float32Array {
+  const n = pcm.byteLength >> 1;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) out[i] = pcm.getInt16(i * 2, true) / 32768;
+  return out;
+}
+
+/** A relay audio frame: 4-byte big-endian sentence id, then an even number (at least 2) of PCM bytes. */
+export function parseAudioFrame(buf: ArrayBuffer): { id: number; pcm: DataView } | null {
+  if (buf.byteLength < 6 || (buf.byteLength - 4) % 2 !== 0) return null;
+  return { id: new DataView(buf).getUint32(0), pcm: new DataView(buf, 4) };
+}

@@ -1,14 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DUCK_GAIN, base64ToBytes, originalGain, queueRule } from '../src/voice.js';
+import { DUCK_GAIN, base64ToBytes, clipsToDrop, originalGain } from '../src/voice.js';
 
-test('queue rule: normal speed alone, 1.15 with two, 1.3 with three, the oldest dropped beyond three', () => {
-  assert.deepEqual(queueRule(0), { drop: 0, rate: 1 });
-  assert.deepEqual(queueRule(1), { drop: 0, rate: 1 });
-  assert.deepEqual(queueRule(2), { drop: 0, rate: 1.15 });
-  assert.deepEqual(queueRule(3), { drop: 0, rate: 1.3 });
-  assert.deepEqual(queueRule(4), { drop: 1, rate: 1.3 });
-  assert.deepEqual(queueRule(7), { drop: 4, rate: 1.3 });
+test('whole clips: the oldest waiting dropped beyond three (no rate change)', () => {
+  assert.equal(clipsToDrop(0), 0);
+  assert.equal(clipsToDrop(3), 0);
+  assert.equal(clipsToDrop(4), 1);
+  assert.equal(clipsToDrop(7), 4);
 });
 
 test('original gain: turned down only for translated mode with voice on', () => {

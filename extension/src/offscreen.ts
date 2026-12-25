@@ -11,7 +11,9 @@ import {
 } from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
 import { buildRelayUrl, isRelayUrl, type Settings } from './settings.js';
-import { base64ToBytes, originalGain, queueRule } from './voice.js';
+import { END_WAIT_MS, StreamScheduler, int16ToFloat32, parseAudioFrame, type PlayOp } from './stream-player.js';
+import { TimingJoin, parseTiming, type SentenceTiming } from './timing.js';
+import { base64ToBytes, clipsToDrop, originalGain } from './voice.js';
 
 const RECONNECT_MS = 1_000;
 /**
@@ -39,12 +41,16 @@ interface Relay {
   ready: boolean;
   /** The relay said it will send speech (`ready.voice`). */
   voice: boolean;
+  /** Speech comes as `audio_start`, binary frames and `audio_end` (`ready.voiceStream`). */
+  voiceStream: boolean;
   readyTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface Clip {
   id: number;
   buffer: AudioBuffer;
+  /** When the clip's message arrived (ms), for its queue time. */
+  receivedAt: number;
 }
 
 let capture: Capture | null = null;
@@ -63,6 +69,18 @@ let playing: AudioBufferSourceNode | null = null;
 let decodeChain: Promise<void> = Promise.resolve();
 /** Bumped whenever the queue is cleared, so a clip still decoding is thrown away. */
 let voiceGeneration = 0;
+
+// Streamed voice: the scheduler decides, these sources play; every one is stopped on a reset.
+const streamSources = new Set<AudioBufferSourceNode>();
+let streamTick: ReturnType<typeof setInterval> | undefined;
+const timing = new TimingJoin((t) => reportTiming(t));
+const scheduler = new StreamScheduler({
+  audioNow: () => capture?.ctx.currentTime ?? 0,
+  nowMs: () => performance.now(),
+  play: (op) => playChunk(op),
+  onPlayStart: (id, queueMs) => timing.onPlayStart(id, queueMs),
+  onDiscard: (id) => timing.onDropped(id),
+});
 
 chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
   // only the service worker: content scripts (sender.tab set) and other extensions are ignored
@@ -124,6 +142,7 @@ function onSpeech(r: Relay, event: RelayAudio): void {
   const data = event.data;
   const gen = voiceGeneration;
   const ctx = c.ctx;
+  const receivedAt = performance.now();
   // decoded one after another, so clips reach the queue in the order the relay sent them
   decodeChain = decodeChain.then(async () => {
     if (gen !== voiceGeneration) return;
@@ -132,8 +151,8 @@ function onSpeech(r: Relay, event: RelayAudio): void {
       if (gen !== voiceGeneration) return;
       let at = clips.length;
       while (at > 0 && (clips[at - 1] as Clip).id > event.id) at--;
-      clips.splice(at, 0, { id: event.id, buffer });
-      clips.splice(0, queueRule(clips.length).drop); // staying live: the oldest waiting clip goes first
+      clips.splice(at, 0, { id: event.id, buffer, receivedAt });
+      dropClips(clipsToDrop(clips.length)); // staying live: the oldest waiting clip goes first
       playNext();
     } catch {
       // undecodable audio: that sentence stays silent
@@ -141,18 +160,21 @@ function onSpeech(r: Relay, event: RelayAudio): void {
   });
 }
 
-/** Starts the next clip when none is playing: at a faster rate when several wait, dropping the oldest beyond three. */
+function dropClips(n: number): void {
+  for (const clip of clips.splice(0, n)) timing.onDropped(clip.id);
+}
+
+/** Starts the next clip when none is playing, at normal speed, dropping the oldest beyond three. */
 function playNext(): void {
   const c = capture;
   if (!c || playing || clips.length === 0) return;
-  const { drop, rate } = queueRule(clips.length);
-  clips.splice(0, drop);
+  dropClips(clipsToDrop(clips.length));
   const clip = clips.shift();
   if (!clip) return;
   const src = c.ctx.createBufferSource();
   src.buffer = clip.buffer;
-  src.playbackRate.value = rate;
   src.connect(c.ctx.destination);
+  timing.onPlayStart(clip.id, Math.max(0, Math.round(performance.now() - clip.receivedAt)));
   playing = src;
   src.onended = () => {
     if (playing !== src) return;
@@ -162,20 +184,72 @@ function playNext(): void {
   src.start();
 }
 
-/** Clears the queue and cuts the current clip (stop, error, language or mode change). */
+/** Clears the queues and cuts everything playing or scheduled (stop, error, language or mode change). */
 function stopVoice(): void {
   voiceGeneration++;
   clips = [];
-  const src = playing;
+  scheduler.reset();
+  timing.clear();
+  clearInterval(streamTick);
+  streamTick = undefined;
+  const sources = [...streamSources];
+  streamSources.clear();
+  if (playing) sources.push(playing);
   playing = null;
-  if (!src) return;
-  src.onended = null;
-  try {
-    src.stop();
-  } catch {
-    // already ended
+  for (const src of sources) {
+    src.onended = null;
+    try {
+      src.stop();
+    } catch {
+      // already ended
+    }
+    src.disconnect();
   }
-  src.disconnect();
+}
+
+/** Streamed speech is played only in translated mode, after `ready` with `voice` and `voiceStream`. */
+function streamOn(r: Relay): boolean {
+  return capture !== null && settings?.audioMode === 'translated' && r.ready && r.voice && r.voiceStream;
+}
+
+function onAudioFrame(r: Relay, data: ArrayBuffer): void {
+  if (!streamOn(r)) return;
+  const frame = parseAudioFrame(data);
+  if (!frame) return;
+  scheduler.chunk(frame.id, int16ToFloat32(frame.pcm));
+}
+
+function onStreamStart(r: Relay, id: number, sampleRate: number): void {
+  if (!streamOn(r)) return;
+  scheduler.start(id, sampleRate);
+  // releases a sentence whose audio_end never comes; runs only while there is something to play
+  streamTick ??= setInterval(() => {
+    scheduler.tick();
+    if (scheduler.idle()) {
+      clearInterval(streamTick);
+      streamTick = undefined;
+    }
+  }, END_WAIT_MS / 10);
+}
+
+function playChunk(op: PlayOp): void {
+  const c = capture;
+  if (!c) return;
+  const buffer = c.ctx.createBuffer(1, op.samples.length, op.sampleRate);
+  buffer.getChannelData(0).set(op.samples);
+  const src = c.ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(c.ctx.destination);
+  src.onended = () => {
+    streamSources.delete(src);
+    src.disconnect();
+  };
+  streamSources.add(src);
+  src.start(op.at);
+}
+
+function reportTiming(t: SentenceTiming): void {
+  report({ to: 'background', type: 'offscreenTiming', sessionId, timing: t });
 }
 
 async function start(id: string, streamId: string, s: Settings): Promise<void> {
@@ -262,7 +336,7 @@ function connect(): void {
     return fail(LOCAL_CODES.badRelayUrl);
   }
   ws.binaryType = 'arraybuffer';
-  const r: Relay = { ws, opened: false, ready: false, voice: false };
+  const r: Relay = { ws, opened: false, ready: false, voice: false, voiceStream: false };
   relay = r;
   ws.onopen = () => {
     if (relay !== r) return;
@@ -273,17 +347,32 @@ function connect(): void {
     }, READY_TIMEOUT_MS);
   };
   ws.onmessage = (e: MessageEvent) => {
-    if (relay !== r || typeof e.data !== 'string') return;
+    if (relay !== r) return;
+    if (e.data instanceof ArrayBuffer) {
+      onAudioFrame(r, e.data); // speech frames are played here, never forwarded
+      return;
+    }
+    if (typeof e.data !== 'string') return;
     const event = parseRelayEvent(e.data);
     if (!event) return;
-    if (event.type === 'audio') {
-      onSpeech(r, event); // played here, never forwarded
-      return;
+    // speech is played here and timing goes to the service worker only: neither is forwarded to the tab
+    switch (event.type) {
+      case 'audio':
+        return onSpeech(r, event);
+      case 'audio_start':
+        return onStreamStart(r, event.id, event.sampleRate);
+      case 'audio_end':
+        return scheduler.end(event.id);
+      case 'timing': {
+        const t = parseTiming(event); // numbers only, without the message type
+        return t ? timing.onRelay(t) : undefined;
+      }
     }
     forward(event);
     if (event.type === 'ready') {
       r.ready = true;
       r.voice = event.voice;
+      r.voiceStream = event.voiceStream;
       clearTimeout(r.readyTimer);
       applyGain();
       status('live');

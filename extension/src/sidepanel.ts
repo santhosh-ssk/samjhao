@@ -15,6 +15,7 @@ import {
   type Settings,
   type SubtitleSize,
 } from './settings.js';
+import { TIMING_KEY, delayLine, parseTimings, type SentenceTiming } from './timing.js';
 import { TRANSCRIPT_KEY, atBottom, parseTranscript, transcriptText, type Transcript } from './transcript.js';
 
 const VOLUME_SAVE_MS = 100;
@@ -24,6 +25,7 @@ const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) 
 const actionBtn = $<HTMLButtonElement>('action');
 const statusLine = $<HTMLParagraphElement>('status');
 const remainingLine = $<HTMLParagraphElement>('remaining');
+const delayText = $<HTMLParagraphElement>('delay');
 const sourceLang = $<HTMLSelectElement>('sourceLang');
 const targetLang = $<HTMLSelectElement>('targetLang');
 const sameHint = $<HTMLParagraphElement>('sameHint');
@@ -36,12 +38,16 @@ const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
 
 let session: Session = parseSession(undefined);
 let activeTabId: number | null = null;
+let timings: SentenceTiming[] = [];
 
 // ---- header: status and Start/Stop ----
 
 function render(): void {
   const v = panelView(session, activeTabId);
   statusLine.textContent = v.status;
+  const delay = session.state === 'live' ? delayLine(timings) : null;
+  delayText.textContent = delay ?? '';
+  delayText.hidden = delay === null;
   remainingLine.textContent = v.remaining ?? '';
   remainingLine.hidden = v.remaining === null;
   actionBtn.textContent = v.action === 'stop' ? 'Stop' : 'Start';
@@ -69,8 +75,9 @@ actionBtn.addEventListener('click', () => {
 });
 
 chrome.tabs.onActivated.addListener(() => void queryActiveTab());
-void chrome.storage.session.get(SESSION_KEY).then((got) => {
+void chrome.storage.session.get([SESSION_KEY, TIMING_KEY]).then((got) => {
   session = parseSession(got[SESSION_KEY]);
+  timings = parseTimings(got[TIMING_KEY]);
   render();
 });
 
@@ -133,6 +140,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[SETTINGS_KEY]) show(mergeSettings(changes[SETTINGS_KEY].newValue));
   if (area === 'session' && changes[SESSION_KEY]) {
     session = parseSession(changes[SESSION_KEY].newValue);
+    render();
+  }
+  if (area === 'session' && changes[TIMING_KEY]) {
+    timings = parseTimings(changes[TIMING_KEY].newValue);
     render();
   }
   if (area === 'session' && changes[TRANSCRIPT_KEY]) showTranscript(parseTranscript(changes[TRANSCRIPT_KEY].newValue));
