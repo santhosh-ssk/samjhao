@@ -520,6 +520,7 @@ export class Session {
     let firstAt: number | undefined;
     let odd: number | undefined; // a trailing odd byte, carried to this sentence's next frame
     let failed = false;
+    let cutOff = false;
     this.send({ type: 'audio_start', id, sampleRate: this.deps.config.ttsStreamSampleRate });
     try {
       await this.synthesizeStreamFn(job.text, code, {
@@ -530,7 +531,14 @@ export class Session {
         onStatus: (s) => this.countStatus(s),
         onAudio: (pcm) => {
           firstAt ??= this.nowMs();
-          odd = this.sendPcm(id, pcm, odd, ctl);
+          if (cutOff) return;
+          // a client that does not keep up has the sentence cut off
+          if (this.ws.bufferedAmount > MAX_CLIENT_AUDIO_BUFFER) {
+            cutOff = true;
+            ctl.abort();
+            return;
+          }
+          odd = this.sendPcm(id, pcm, odd);
         },
         totalTimeoutMs: this.timers.ttsTotalTimeoutMs,
         idleTimeoutMs: this.timers.ttsIdleTimeoutMs,
@@ -542,6 +550,7 @@ export class Session {
       this.ttsAborts.delete(ctl);
     }
     if (this.shuttingDown) return;
+    failed ||= cutOff; // the whole-clip fallback delivers in one piece, so its cut does not throw
     if (failed) {
       this.ttsFailed++;
       this.deps.log('tts_failed', { user: this.userId, target: this.params.target });
@@ -561,19 +570,14 @@ export class Session {
 
   /**
    * Sends PCM as one binary frame: 4-byte big-endian sentence id, then an even number of bytes. Returns the odd
-   * trailing byte, if any, for the next frame. A client that does not keep up cuts the sentence off.
+   * trailing byte, if any, for the next frame.
    */
-  private sendPcm(id: number, pcm: Uint8Array, odd: number | undefined, ctl: AbortController): number | undefined {
+  private sendPcm(id: number, pcm: Uint8Array, odd: number | undefined): number | undefined {
     if (pcm.length === 0) return odd;
     const len = pcm.length + (odd === undefined ? 0 : 1);
     const even = len & ~1;
     const next = even < len ? pcm[pcm.length - 1] : undefined;
-    if (even === 0) return next;
-    if (this.ws.readyState !== this.ws.OPEN) return next;
-    if (this.ws.bufferedAmount > MAX_CLIENT_AUDIO_BUFFER) {
-      ctl.abort();
-      return next;
-    }
+    if (even === 0 || this.ws.readyState !== this.ws.OPEN) return next;
     const frame = Buffer.allocUnsafe(4 + even);
     frame.writeUInt32BE(id, 0);
     if (odd === undefined) frame.set(pcm.subarray(0, even), 4);
@@ -627,7 +631,7 @@ export class Session {
     target: string,
   ): Promise<{ text: string | null; ms: number; failed: boolean }> {
     if (target === 'en-IN' || toTranslateCode(target) === toTranslateCode(lang)) return { text: null, ms: 0, failed: false };
-    const t0 = Date.now();
+    const t0 = this.nowMs();
     try {
       // metered when sent (each attempt), so in-flight and retried calls count even if the client leaves
       const r = await this.translateFn(
@@ -637,10 +641,10 @@ export class Session {
         (chars) => this.meterChars(chars),
         (s) => this.countStatus(s),
       );
-      return { text: r.text, ms: Date.now() - t0, failed: false };
+      return { text: r.text, ms: Math.max(0, this.nowMs() - t0), failed: false };
     } catch {
       this.deps.log('translate_failed', { user: this.userId, target });
-      return { text: null, ms: Date.now() - t0, failed: true };
+      return { text: null, ms: Math.max(0, this.nowMs() - t0), failed: true };
     }
   }
 

@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -15,6 +15,18 @@ const KEY = 'test-key-not-real';
 type Msg = Record<string, unknown>;
 
 const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Everything a test opened; closed after the file even when a test failed, so a failure cannot hang the run. */
+const cleanups: Array<() => unknown> = [];
+after(async () => {
+  for (const c of cleanups.splice(0)) {
+    try {
+      await c();
+    } catch {
+      // already closed
+    }
+  }
+});
 
 async function until(cond: () => Promise<boolean> | boolean, what = 'condition'): Promise<void> {
   for (let i = 0; i < 200; i++) {
@@ -151,10 +163,14 @@ async function fakeSpeech(script: Script, restAudio: Buffer | null = null): Prom
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   fake.streamUrl = `${base}/stream`;
   fake.restUrl = `${base}/rest`;
+  let closed = false;
   fake.close = () => {
+    if (closed) return;
+    closed = true;
     server.closeAllConnections();
     server.close();
   };
+  cleanups.push(fake.close);
   return fake;
 }
 
@@ -237,6 +253,7 @@ async function run(opts: {
     ...(opts.ttsTimers ? { ttsTimers: opts.ttsTimers } : {}),
     log: (event, f) => logs.push({ event, ...f }),
   });
+  cleanups.push(stt.close, () => relay.close());
   // target en-IN speaks the source text, so no translate service is needed
   const c = connect(relay.port, opts.query ?? 'target=en-IN&source=en-IN&voice=1');
   await new Promise((r) => c.ws.once('open', r));
@@ -350,10 +367,11 @@ test('streamed speech: two overlapping sentences interleave and each gets exactl
   const speech = await fakeSpeech(async (body, w) => {
     const mine = String(body['text']).includes('number 0') ? 0 : 1;
     const other = 1 - mine;
+    // each write waits until the client has this sentence's previous frame, so no two chunks are read as one
     w.write(Buffer.alloc(100, mine + 1));
-    await until(() => framesOf(other) > 0, `frame of ${other}`);
+    await until(() => framesOf(mine) > 0 && framesOf(other) > 0, `first frames`);
     w.write(Buffer.alloc(100, mine + 1));
-    await until(() => framesOf(other) > 1, `second frame of ${other}`);
+    await until(() => framesOf(mine) > 1 && framesOf(other) > 1, `second frames`);
     w.end();
   });
   const r = await run({ finals: [sentence(0), sentence(1)], speech });
