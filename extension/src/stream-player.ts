@@ -1,6 +1,7 @@
 // Pure scheduling of streamed translated voice; offscreen.ts applies it to Web Audio. Sentences play in id order:
 // chunks of the sentence being played are scheduled back to back as they arrive, chunks of later ones are held until
 // their turn.
+import { VoiceCounts, type DropReason, type VoiceStats } from './voice-stats.js';
 
 /** Lead before the first chunk after silence, so the audio does not start late and click. */
 export const LEAD_S = 0.12;
@@ -54,13 +55,18 @@ export class StreamScheduler {
   private sentences = new Map<number, Sentence>();
   private current: Sentence | null = null;
   private nextTime = 0;
+  private readonly counts = new VoiceCounts();
 
   constructor(private readonly hooks: SchedulerHooks) {}
 
-  /** `audio_start`: a sentence is coming; it plays after every lower id. */
+  /**
+   * `audio_start`: a sentence is coming; it plays after every lower id it knows of. Ids need not start at 0 or follow
+   * each other: an id that never gets an `audio_start` (a piece without speech) holds nothing up.
+   */
   start(id: number, sampleRate: number): void {
     if (this.sentences.has(id) || (this.current !== null && id < this.current.id)) return;
     if (!Number.isFinite(sampleRate) || sampleRate < 3000 || sampleRate > 96000) return;
+    this.counts.received++;
     const s: Sentence = {
       id,
       sampleRate,
@@ -75,7 +81,7 @@ export class StreamScheduler {
     if (this.current === null) this.advance();
     // staying live matters more than completeness
     const waiting = this.waiting();
-    while (waiting.length > MAX_WAITING) this.discard(waiting.shift()!);
+    while (waiting.length > MAX_WAITING) this.discard(waiting.shift()!, 'backlog');
   }
 
   /** One binary frame's PCM for sentence `id`. */
@@ -94,16 +100,20 @@ export class StreamScheduler {
     while (this.heldSeconds() > MAX_HELD_S) {
       const oldest = this.waiting().find((w) => w.heldSamples > 0);
       if (!oldest) break;
-      this.discard(oldest);
+      this.discard(oldest, 'held_cap');
     }
   }
 
-  /** `audio_end` (with or without an error): no more audio for `id`. */
+  /**
+   * `audio_end` (with or without an error): no more audio for `id`. A waiting sentence that never had a frame is done
+   * at once, so it takes no place in the backlog.
+   */
   end(id: number): void {
     const s = this.sentences.get(id);
     if (!s) return;
     s.ended = true;
     if (s === this.current) this.finishCurrent();
+    else if (s.firstChunkAt === undefined) this.sentences.delete(id);
   }
 
   /**
@@ -114,17 +124,37 @@ export class StreamScheduler {
     const s = this.current;
     if (s && !s.ended && this.hooks.nowMs() - s.lastAt >= END_WAIT_MS) {
       s.ended = true;
-      this.finishCurrent();
+      this.counts.drop('late_end');
+      if (!s.playing) this.hooks.onDiscard?.(s.id);
+      this.finishCurrent(false);
     } else if (s === null) {
       this.advance();
     }
   }
 
-  /** Stop, error, language or audio-mode change: forget everything (the caller stops the scheduled sources). */
+  /**
+   * Stop, error, language or audio-mode change: forget everything (the caller stops the scheduled sources). Every
+   * sentence still known is counted as dropped; the counts themselves stay until `clearStats`.
+   */
   reset(): void {
+    for (let i = 0; i < this.sentences.size; i++) this.counts.drop('reset');
     this.sentences.clear();
     this.current = null;
     this.nextTime = 0;
+  }
+
+  /** The counts of this connection, with the audio scheduled ahead and held as the queue. */
+  stats(): VoiceStats {
+    return this.counts.snapshot(this.queuedSeconds() * 1000);
+  }
+
+  clearStats(): void {
+    this.counts.clear();
+  }
+
+  /** Audio scheduled ahead of the audio clock plus audio held for later sentences, in seconds. */
+  queuedSeconds(): number {
+    return Math.max(0, this.nextTime - this.hooks.audioNow()) + this.heldSeconds();
   }
 
   /** Nothing playing, held or expected. */
@@ -159,15 +189,20 @@ export class StreamScheduler {
     this.nextTime = at + samples.length / s.sampleRate;
     if (!s.playing) {
       s.playing = true;
+      this.counts.started++;
       const waitedMs = this.hooks.nowMs() - (s.firstChunkAt ?? this.hooks.nowMs());
       this.hooks.onPlayStart?.(s.id, Math.max(0, Math.round(waitedMs + (at - audioNow) * 1000)));
     }
     this.hooks.play({ id: s.id, samples, sampleRate: s.sampleRate, at });
   }
 
-  private finishCurrent(): void {
+  /** The current sentence is over; `complete` when its `audio_end` came (it counts as played if it had audio). */
+  private finishCurrent(complete = true): void {
     const s = this.current;
-    if (s) this.sentences.delete(s.id);
+    if (s) {
+      this.sentences.delete(s.id);
+      if (complete && s.playing) this.counts.finished++;
+    }
     this.current = null;
     this.advance();
   }
@@ -181,6 +216,8 @@ export class StreamScheduler {
       const next = this.waiting()[0];
       if (!next || this.nextTime - this.hooks.audioNow() > MAX_AHEAD_S) return;
       this.current = next;
+      // the wait for a missing audio_end runs from its turn, not from frames that arrived while it waited
+      next.lastAt = this.hooks.nowMs();
       const held = next.held;
       next.held = [];
       next.heldSamples = 0;
@@ -188,12 +225,14 @@ export class StreamScheduler {
       if (next.ended) {
         this.sentences.delete(next.id);
         this.current = null;
+        if (next.playing) this.counts.finished++;
       }
     }
   }
 
-  private discard(s: Sentence): void {
+  private discard(s: Sentence, reason: DropReason): void {
     this.sentences.delete(s.id);
+    this.counts.drop(reason);
     this.hooks.onDiscard?.(s.id);
   }
 }

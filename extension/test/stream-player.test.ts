@@ -225,3 +225,128 @@ test('frame parser: big-endian id, rejects frames under 6 bytes or with an odd P
   assert.equal(parseAudioFrame(new ArrayBuffer(7)), null, 'odd PCM length');
   assert.ok(parseAudioFrame(new ArrayBuffer(6)));
 });
+
+// ---- round 3: what the player did, and the first sentences ----
+
+test('counts: received, started, finished, and every drop with its reason', () => {
+  const { s, discarded, clock } = setup();
+  for (const id of [0, 1, 2, 3]) s.start(id, RATE);
+  s.chunk(0, chunk(100, 0));
+  s.start(4, RATE); // five known, four waiting: 1 goes (backlog)
+  s.end(0); // played to its end; 2 is next
+  assert.equal(s.currentId(), 2);
+  s.chunk(3, chunk(61_000, 3)); // over the 60 s held cap (held_cap)
+  clock.ms += END_WAIT_MS;
+  s.tick(); // 2 never had a frame nor an audio_end (late_end); 4 is next
+  assert.equal(s.currentId(), 4);
+  s.chunk(4, chunk(100, 4));
+  s.reset(); // 4 was still playing (reset)
+  const st = s.stats();
+  assert.deepEqual(
+    { received: st.received, started: st.started, finished: st.finished, dropped: st.dropped },
+    { received: 5, started: 2, finished: 1, dropped: 4 },
+  );
+  assert.deepEqual(st.reasons, { backlog: 1, held_cap: 1, reset: 1, late_end: 1 });
+  assert.deepEqual(discarded, [1, 3, 2], 'a late sentence that never played is reported to the timing join');
+  s.clearStats();
+  assert.deepEqual(s.stats().reasons, { backlog: 0, held_cap: 0, reset: 0, late_end: 0 });
+  assert.equal(s.stats().received, 0);
+});
+
+test('queue length: audio scheduled ahead plus audio held', () => {
+  const { s, clock } = setup();
+  assert.equal(s.stats().queuedMs, 0);
+  s.start(0, RATE);
+  s.chunk(0, chunk(1_000, 0)); // starts after the lead
+  assert.equal(s.stats().queuedMs, Math.round((LEAD_S + 1) * 1000));
+  s.start(1, RATE);
+  s.chunk(1, chunk(500, 1)); // held
+  clock.audio = 10 + LEAD_S + 0.5;
+  assert.equal(s.stats().queuedMs, 1_000);
+  clock.audio = 30;
+  assert.equal(s.stats().queuedMs, 500, 'only the held audio is left');
+});
+
+test('first sentence: audio_start right after ready plays at once, on a fresh clock and after a reset', () => {
+  const { s, played, starts, clock } = setup();
+  clock.audio = 0; // a context that has just started
+  s.start(0, RATE);
+  s.chunk(0, chunk(100, 0));
+  assert.equal(played.length, 1);
+  assert.ok(close(played[0]!.at, LEAD_S));
+  assert.deepEqual(starts[0], [0, Math.round(LEAD_S * 1000)]);
+  // a connection ended mid-sentence 7; the next connection's ids start at 0 again
+  s.start(7, RATE);
+  s.chunk(7, chunk(100, 7));
+  s.reset();
+  clock.audio = 5;
+  s.start(0, RATE);
+  s.chunk(0, chunk(100, 0));
+  assert.equal(played.at(-1)!.id, 0);
+  assert.ok(close(played.at(-1)!.at, 5 + LEAD_S));
+  assert.equal(s.stats().dropped, 2, 'the cut sentences count as reset');
+});
+
+test('a sentence arriving while the previous one has more than 2 s ahead waits, then follows it; nothing dropped', () => {
+  const { s, played, clock } = setup();
+  s.start(0, RATE);
+  s.chunk(0, chunk(5_000, 0));
+  s.end(0);
+  s.start(1, RATE);
+  s.chunk(1, chunk(1_000, 1));
+  s.end(1);
+  s.tick();
+  assert.deepEqual(played.map((p) => p.id), [0], 'held while 5 s are ahead');
+  assert.deepEqual(s.waitingIds(), [1]);
+  clock.audio = 10 + LEAD_S + 5 - MAX_AHEAD_S + 0.01;
+  s.tick();
+  assert.deepEqual(played.map((p) => p.id), [0, 1]);
+  assert.ok(close(played[1]!.at, 10 + LEAD_S + 5), 'straight after sentence 0');
+  const st = s.stats();
+  assert.equal(st.dropped, 0);
+  assert.equal(st.finished, 2);
+  assert.equal(s.idle(), true);
+});
+
+test('ids that do not start at 0 or have gaps; an id without audio holds nothing up', () => {
+  const { s, played } = setup();
+  s.start(5, RATE);
+  s.chunk(5, chunk(100, 5));
+  s.start(7, RATE);
+  s.chunk(7, chunk(100, 7));
+  s.end(6); // the relay's audio_end "none" for a piece without speech: no audio_start came
+  assert.deepEqual(played.map((p) => p.id), [5]);
+  s.end(5);
+  assert.deepEqual(played.map((p) => p.id), [5, 7], '7 follows 5 without waiting for 6');
+  // an audio_end without frames while it waits: done at once, no place in the backlog
+  s.start(8, RATE);
+  s.end(8);
+  assert.deepEqual(s.waitingIds(), []);
+  for (const id of [9, 10, 11]) s.start(id, RATE);
+  assert.deepEqual(s.waitingIds(), [9, 10, 11]);
+  assert.equal(s.stats().dropped, 0);
+  s.chunk(9, chunk(100, 9));
+  s.end(7);
+  assert.equal(played.at(-1)!.id, 9);
+});
+
+test('the wait for a missing audio_end starts at the sentence\'s turn, not at its last frame', () => {
+  const { s, played, clock } = setup();
+  s.start(0, RATE);
+  s.chunk(0, chunk(3_000, 0));
+  s.end(0);
+  s.start(1, RATE);
+  s.chunk(1, chunk(100, 1)); // held behind 3 s of audio; its audio_end is still to come
+  clock.ms += END_WAIT_MS + 1_000;
+  clock.audio = 10 + LEAD_S + 3 - MAX_AHEAD_S + 0.01;
+  s.tick();
+  assert.equal(s.currentId(), 1, 'its turn');
+  s.tick();
+  assert.equal(s.currentId(), 1, 'not released at once');
+  s.chunk(1, chunk(100, 1));
+  assert.deepEqual(played.map((p) => p.id), [0, 1, 1], 'later frames still play');
+  clock.ms += END_WAIT_MS;
+  s.tick();
+  assert.equal(s.currentId(), null);
+  assert.equal(s.stats().reasons.late_end, 1);
+});
