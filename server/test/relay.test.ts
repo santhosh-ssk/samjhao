@@ -102,7 +102,7 @@ async function until(cond: () => Promise<boolean>): Promise<void> {
   assert.fail('condition not reached');
 }
 
-const fastTimers = { authTimeoutMs: 150, meterIntervalMs: 60_000, limitCheckIntervalMs: 20, idleFlushMs: 60_000 };
+const fastTimers = { authTimeoutMs: 150, meterIntervalMs: 60_000, limitCheckIntervalMs: 20, carryFlushMs: 60_000 };
 
 test('relay: auth, ready, partial, ordered finals, metering', async () => {
   const stt = await fakeStt();
@@ -139,7 +139,7 @@ test('relay: auth, ready, partial, ordered finals, metering', async () => {
   assert.equal(q.get('mode'), 'transcribe');
   assert.equal(q.get('sample_rate'), '16000');
   assert.equal(q.get('encoding'), 'linear16');
-  assert.equal(q.get('stream_type'), 'fast');
+  assert.equal(q.get('stream_type'), 'balanced');
   assert.deepEqual(stt.frames, [3200, 3200, 3200]);
 
   const seq = c.msgs.map((m) => (m['type'] === 'final' ? `final${m['id']}` : m['type']));
@@ -158,6 +158,48 @@ test('relay: auth, ready, partial, ordered finals, metering', async () => {
   assert.deepEqual(await store.getTotal(), used);
   await until(async () => relay.limits.activeCount === 0);
 
+  await relay.close();
+  stt.close();
+  tr.close();
+});
+
+test('relay: a carried fragment is released on its own clock during continuous speech', async () => {
+  const stt = await fakeStt();
+  const tr = await fakeTranslate();
+  const config = loadConfig({
+    SARVAM_API_KEY: KEY,
+    SARVAM_STT_URL: stt.url,
+    SARVAM_TRANSLATE_URL: tr.url,
+    AUTH_DISABLED: '1',
+    PORT: '0',
+  });
+  const relay = await startRelay({ config, timers: { ...fastTimers, carryFlushMs: 200 }, log: () => {} });
+  let stop = false;
+  stt.onFrames(1, (ws) => {
+    ws.send(JSON.stringify({ event: 'transcript.final', utterance_idx: 0, text: 'and to feel like you', language: 'en-IN' }));
+    let n = 0;
+    const tick = setInterval(() => {
+      if (stop || ws.readyState !== ws.OPEN) return clearInterval(tick);
+      const text = `speaking on ${'and on '.repeat(++n % 5)}`;
+      ws.send(JSON.stringify({ event: 'transcript.partial', utterance_idx: 1, text, language: 'en-IN' }));
+    }, 20);
+  });
+
+  const c = connect(relay.port, 'target=hi-IN&source=en-IN');
+  await open(c.ws);
+  c.ws.send(JSON.stringify({ type: 'auth', devUser: 'tester' }));
+  await c.waitFor((m) => m['type'] === 'ready');
+  c.ws.send(Buffer.alloc(3200), { binary: true });
+  const t0 = Date.now();
+  const fin = await c.waitFor((m) => m['type'] === 'final');
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(fin['source'], { text: 'and to feel like you', lang: 'en-IN' });
+  assert.ok(elapsed < 600, `carried text took ${elapsed} ms`);
+  assert.ok(c.msgs.filter((m) => m['type'] === 'partial').length >= 3, 'partials were still arriving');
+
+  stop = true;
+  c.ws.close();
+  await until(async () => relay.limits.activeCount === 0);
   await relay.close();
   stt.close();
   tr.close();

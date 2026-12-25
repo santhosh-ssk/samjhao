@@ -58,3 +58,50 @@ test('a rewritten utterance (offset beyond new length) emits nothing', () => {
   assert.deepEqual(s.onPartial(0, 'Short'), []);
   assert.deepEqual(s.onFinal(0, 'Short'), []);
 });
+
+test('a 30-character final without an end mark is carried, then joined to the next sentence', () => {
+  const s = new Segmenter();
+  const frag = 'and then we walked to the shop';
+  assert.equal(frag.length, 30);
+  assert.deepEqual(s.onFinal(0, frag), []);
+  assert.deepEqual(s.onFinal(1, 'It was closed.'), [`${frag} It was closed.`]);
+});
+
+test('a 60-character final without an end mark is emitted at once', () => {
+  const s = new Segmenter();
+  const text = 'and then we walked to the shop and found that it was closed!'.replace('!', 'd');
+  assert.equal(text.length, 60);
+  assert.deepEqual(s.onFinal(0, text), [text]);
+  assert.equal(s.hasCarry(), false);
+});
+
+test('a long partial with a comma at 150 is cut at the comma and not re-emitted', () => {
+  const s = new Segmenter();
+  const head = 'a'.repeat(149);
+  const text = `${head}, ${'word '.repeat(30)}`.trimEnd();
+  assert.ok(text.length > 240 && text.indexOf(', ') === 149);
+  assert.deepEqual(s.onPartial(0, text), [`${head},`]);
+  assert.deepEqual(s.onPartial(0, `${text} ${'more '.repeat(10)}`), []);
+});
+
+test('a long partial without a comma is cut at a word boundary within 240 characters', () => {
+  const s = new Segmenter();
+  const text = 'wordy '.repeat(50).trim();
+  assert.equal(text.length, 299);
+  const out = s.onPartial(0, text);
+  assert.equal(out.length, 1);
+  assert.ok(out[0]!.length <= 240 && out[0]!.endsWith('wordy'));
+  assert.deepEqual(s.onPartial(0, text), []);
+});
+
+test('hasCarry follows the carried fragment', () => {
+  const s = new Segmenter();
+  assert.equal(s.hasCarry(), false);
+  s.onFinal(0, 'and to feel like you');
+  assert.equal(s.hasCarry(), true);
+  s.flush();
+  assert.equal(s.hasCarry(), false);
+  s.onFinal(1, 'and to feel like you');
+  s.onFinal(2, 'Know what it means.');
+  assert.equal(s.hasCarry(), false);
+});

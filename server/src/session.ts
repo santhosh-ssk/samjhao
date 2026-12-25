@@ -11,7 +11,7 @@ export interface SessionTimers {
   authTimeoutMs: number;
   meterIntervalMs: number;
   limitCheckIntervalMs: number;
-  idleFlushMs: number;
+  carryFlushMs: number;
   sttConnectTimeoutMs: number;
 }
 
@@ -19,7 +19,7 @@ export const DEFAULT_TIMERS: SessionTimers = {
   authTimeoutMs: 5_000,
   meterIntervalMs: 30_000,
   limitCheckIntervalMs: 5_000,
-  idleFlushMs: 6_000,
+  carryFlushMs: 2_500,
   sttConnectTimeoutMs: 10_000,
 };
 
@@ -61,7 +61,7 @@ export class Session {
   private authTimer: NodeJS.Timeout | undefined;
   private meterTimer: NodeJS.Timeout | undefined;
   private limitTimer: NodeJS.Timeout | undefined;
-  private idleTimer: NodeJS.Timeout | undefined;
+  private carryTimer: NodeJS.Timeout | undefined;
   private connectTimer: NodeJS.Timeout | undefined;
 
   private forwardedBytes = 0;
@@ -265,19 +265,28 @@ export class Session {
     this.lang = lang;
     this.send({ type: 'partial', text, lang });
     this.emit(this.segmenter.onPartial(idx, text));
-    this.armIdle();
+    this.updateCarryTimer();
   }
 
   private onFinal(idx: number, text: string, lang: string): void {
     if (this.shuttingDown) return;
     this.lang = lang;
     this.emit(this.segmenter.onFinal(idx, text));
-    this.armIdle();
+    this.updateCarryTimer();
   }
 
-  private armIdle(): void {
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => this.emit(this.segmenter.flush()), this.timers.idleFlushMs);
+  /** The carried fragment has its own clock: new speech never restarts a running timer. */
+  private updateCarryTimer(): void {
+    if (!this.segmenter.hasCarry()) {
+      clearTimeout(this.carryTimer);
+      this.carryTimer = undefined;
+      return;
+    }
+    if (this.carryTimer !== undefined) return;
+    this.carryTimer = setTimeout(() => {
+      this.carryTimer = undefined;
+      if (!this.shuttingDown) this.emit(this.segmenter.flush());
+    }, this.timers.carryFlushMs);
   }
 
   /** Starts translating each sentence now; sends finals strictly in emission order. */
@@ -332,7 +341,7 @@ export class Session {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     clearTimeout(this.authTimer);
-    clearTimeout(this.idleTimer);
+    clearTimeout(this.carryTimer);
     clearTimeout(this.connectTimer);
     clearInterval(this.meterTimer);
     clearInterval(this.limitTimer);

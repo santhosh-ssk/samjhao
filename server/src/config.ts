@@ -49,7 +49,7 @@ export function loadConfig(env: Env = process.env): Config {
     sttUrl: str(env, 'SARVAM_STT_URL', 'wss://api.sarvam.ai/speech-to-text-realtime/ws'),
     translateUrl: str(env, 'SARVAM_TRANSLATE_URL', 'https://api.sarvam.ai/translate'),
     sttModel: str(env, 'STT_MODEL', 'saaras:v4'),
-    sttStreamType: str(env, 'STT_STREAM_TYPE', 'fast'),
+    sttStreamType: str(env, 'STT_STREAM_TYPE', 'balanced'),
     translateModel: str(env, 'TRANSLATE_MODEL', 'mayura:v1'),
     translateMode: str(env, 'TRANSLATE_MODE', 'code-mixed'),
     translateFallbackModel: str(env, 'TRANSLATE_FALLBACK_MODEL', 'sarvam-translate:v1'),
