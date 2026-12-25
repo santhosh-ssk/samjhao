@@ -42,7 +42,7 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `SARVAM_STT_URL` | `wss://api.sarvam.ai/speech-to-text-realtime/ws` | overridable for tests |
 | `SARVAM_TRANSLATE_URL` | `https://api.sarvam.ai/translate` | overridable for tests |
 | `STT_MODEL` | `saaras:v4` | speech-to-text model |
-| `STT_STREAM_TYPE` | `fast` | sent as `stream_type` |
+| `STT_STREAM_TYPE` | `balanced` | sent as `stream_type` |
 | `TRANSLATE_MODEL` | `mayura:v1` | primary translate model |
 | `TRANSLATE_MODE` | `code-mixed` | sent as `mode` only for `mayura` models |
 | `TRANSLATE_FALLBACK_MODEL` | `sarvam-translate:v1` | used when a language is outside the primary model's 11 |
@@ -81,6 +81,11 @@ Relay to client (text JSON):
 | `{"type":"final","id","source":{"text","lang"},"translated":{"text","lang"}\|null,"translateMs"}` | one sentence; `id` rises by one, always in spoken order; `translated` is `null` when target is `en-IN` or equals the spoken language, or with `"error":"translate_failed"` |
 | `{"type":"usage","usedSeconds","remainingSeconds","sessionInr"}` | every 30 s and at session end |
 | `{"type":"error","code","message"}` | then the socket closes |
+
+Sentences are cut at end marks. A final without an end mark that is shorter than 40 characters is carried and joined
+to the next sentence; a carried fragment is released on its own 2.5 s clock (`carryFlushMs`) even while speech
+continues. Text without a sentence boundary is cut after 240 characters, at the last `, ` (when the piece is at least
+60 characters) or at a word boundary, so a speaker who does not pause is never held back.
 
 Error codes: `bad_target`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
 `busy`, `session_limit`, `stt_unavailable`, `internal`.

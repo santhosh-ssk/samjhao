@@ -8,6 +8,10 @@ Added:
   socket and translate with retry), usage store and limits, WebSocket session with ordered finals and metering,
   `/healthz`, SIGTERM shutdown.
 - Offline tests with fake Sarvam servers; `README.md` and `.env.example`.
+- Live test done through the relay on the host.
+- Default `STT_STREAM_TYPE` changed from `fast` to `balanced` (fast gave almost no sentence punctuation).
+- Held-text timer fixed: the carried fragment has its own `carryFlushMs` clock (2.5 s) that partials do not restart;
+  un-emitted text without a sentence boundary is cut after 240 characters.
 
 Next:
 - Chrome extension (`extension/`): tab audio capture, subtitle overlay.
