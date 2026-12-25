@@ -10,6 +10,7 @@ test('defaults', () => {
     devUser: 'anonymous',
     subtitleSize: 'medium',
     originalVolume: 1,
+    barCollapsed: false,
   });
   assert.deepEqual(mergeSettings(null), DEFAULT_SETTINGS);
   assert.deepEqual(mergeSettings('nonsense'), DEFAULT_SETTINGS);
@@ -24,6 +25,7 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
+      barCollapsed: true,
     }),
     {
       relayUrl: 'wss://relay.example.org',
@@ -32,6 +34,7 @@ test('valid stored values override the defaults', () => {
       devUser: 'santhosh_1',
       subtitleSize: 'large',
       originalVolume: 0.4,
+      barCollapsed: true,
     },
   );
 });
@@ -69,6 +72,7 @@ test('invalid values fall back to their default', () => {
       devUser: 'has space',
       subtitleSize: 'huge',
       originalVolume: Number.NaN,
+      barCollapsed: 'yes',
     }),
     DEFAULT_SETTINGS,
   );
@@ -79,6 +83,14 @@ test('invalid values fall back to their default', () => {
 test('volume is clamped to 0..1', () => {
   assert.equal(mergeSettings({ originalVolume: 3 }).originalVolume, 1);
   assert.equal(mergeSettings({ originalVolume: -1 }).originalVolume, 0);
+});
+
+test('barCollapsed: only a boolean is kept, anything else falls back to false', () => {
+  assert.equal(mergeSettings({ barCollapsed: true }).barCollapsed, true);
+  assert.equal(mergeSettings({ barCollapsed: false }).barCollapsed, false);
+  assert.equal(mergeSettings({ barCollapsed: 1 }).barCollapsed, false);
+  assert.equal(mergeSettings({ barCollapsed: 'true' }).barCollapsed, false);
+  assert.equal(mergeSettings({}).barCollapsed, false);
 });
 
 test('httpBase maps ws to http and wss to https', () => {

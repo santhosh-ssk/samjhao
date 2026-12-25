@@ -10,6 +10,8 @@ export interface Settings {
   devUser: string;
   subtitleSize: SubtitleSize;
   originalVolume: number;
+  /** The in-page bar shows only its chip. */
+  barCollapsed: boolean;
 }
 
 export const AUTO_LANG = 'auto';
@@ -24,6 +26,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   devUser: 'anonymous',
   subtitleSize: 'medium',
   originalVolume: 1,
+  barCollapsed: false,
 };
 
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
@@ -57,6 +60,7 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof r.originalVolume === 'number' && Number.isFinite(r.originalVolume)) {
     s.originalVolume = Math.min(1, Math.max(0, r.originalVolume));
   }
+  if (typeof r.barCollapsed === 'boolean') s.barCollapsed = r.barCollapsed;
   return s;
 }
 
