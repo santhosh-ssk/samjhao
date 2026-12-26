@@ -8,6 +8,8 @@ export const MAX_VIDEOS = 50;
 export const MAX_SENTENCES = 5_000;
 /** At most this many key frames per video; when full, no new ones are kept. */
 export const MAX_FRAMES = 300;
+/** Frames of videos without a record yet, held in memory until their first sentence is stored (newest kept). */
+export const MAX_HELD_FRAMES = 10;
 export const MAX_TITLE_CHARS = 200;
 /** Longest sentence text kept (the relay cuts far shorter pieces). */
 export const MAX_TEXT_CHARS = 2_000;
@@ -84,6 +86,23 @@ export type WriteOp =
   /** The video record and all its sentences and frames. */
   | { op: 'deleteVideo'; key: string };
 
+/**
+ * Applies `ops` one by one inside an open transaction; when one throws at once, `abort` is called so the earlier ones
+ * do not commit either, and the error is passed on.
+ */
+export function applyAll(ops: readonly WriteOp[], apply: (o: WriteOp) => void, abort: () => void): void {
+  try {
+    for (const o of ops) apply(o);
+  } catch (e) {
+    try {
+      abort();
+    } catch {
+      // already finished or aborted
+    }
+    throw e;
+  }
+}
+
 /** The storage the rules run on: IndexedDB in the extension, a fake in tests. */
 export interface HistoryBackend {
   getVideo(key: string): Promise<VideoRecord | undefined>;
@@ -98,17 +117,21 @@ export interface HistoryBackend {
 
 const near = (a: number | null, b: number | null): boolean => a !== null && b !== null && Math.abs(a - b) <= DUPLICATE_SEC;
 
+type DuplicateFields = Pick<SentenceRow, 'source' | 'targetLang' | 'videoSec' | 'videoEndSec'>;
+
 /**
- * Re-watching a part must not store it twice: the same source text with a start time within 2 s. A start is first
- * written as the cut time and corrected once the relay's listening wait is known, so cut times within 2 s count too.
+ * Re-watching a part must not store it twice: the same source text for the same target language with a start time
+ * within 2 s. A start is first written as the cut time and corrected once the relay's listening wait is known, so cut
+ * times within 2 s count too. Rows of other target languages are kept side by side.
  */
-export function isDuplicate(
-  a: Pick<SentenceRow, 'source' | 'videoSec' | 'videoEndSec'>,
-  b: Pick<SentenceRow, 'source' | 'videoSec' | 'videoEndSec'>,
-): boolean {
-  if (a.source.trim() !== b.source.trim()) return false;
+export function isDuplicate(a: DuplicateFields, b: DuplicateFields): boolean {
+  if (a.targetLang !== b.targetLang || a.source.trim() !== b.source.trim()) return false;
   return near(a.videoSec, b.videoSec) || near(a.videoEndSec, b.videoEndSec);
 }
+
+/** A frame within 2 s (video time) of a stored frame of the same video is the same picture again. */
+export const isDuplicateFrame = (a: { videoSec: number }, b: { videoSec: number }): boolean =>
+  near(a.videoSec, b.videoSec);
 
 /** The latest video time the content script reported. */
 export interface ReportedTime {
@@ -117,6 +140,8 @@ export interface ReportedTime {
   paused: boolean;
   /** Wall-clock ms when it arrived. */
   at: number;
+  /** An advertisement was playing in the video element (YouTube): nothing is stored meanwhile. */
+  ad?: boolean;
 }
 
 /** The video time a sentence is stamped with when it arrives: the latest report, or null without a recent one. */
@@ -125,10 +150,14 @@ export function cutTime(t: ReportedTime | null, now: number): number | null {
   return t.sec;
 }
 
-/** The start of a sentence: its cut time minus the relay's listening wait (`timing.heardMs`), never below 0. */
-export function startFromHeard(videoEndSec: number | null, heardMs: number): number | null {
+/**
+ * The start of a sentence: its cut time minus the relay's listening wait (`timing.heardMs`) at the video's playback
+ * rate, never below 0.
+ */
+export function startFromHeard(videoEndSec: number | null, heardMs: number, rate = 1): number | null {
   if (videoEndSec === null || !Number.isFinite(heardMs) || heardMs < 0) return videoEndSec;
-  return Math.max(0, Math.round((videoEndSec - heardMs / 1000) * 1000) / 1000);
+  const r = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  return Math.max(0, Math.round((videoEndSec - (heardMs / 1000) * r) * 1000) / 1000);
 }
 
 /** `m:ss` (minutes not wrapped at an hour); `-:--` without a time. */
@@ -216,6 +245,8 @@ export function exportName(key: string, withFrames: boolean): string {
  */
 export class HistoryStore {
   private chain: Promise<unknown> = Promise.resolve();
+  /** Frames of keys without a record yet, oldest first (in memory only: lost when the service worker sleeps). */
+  private held: Array<{ key: string; frame: NewFrame }> = [];
 
   constructor(
     private readonly db: HistoryBackend,
@@ -228,19 +259,22 @@ export class HistoryStore {
     return p;
   }
 
-  /** The record, refreshed; a new one when missing, with the least recently seen deleted beyond `MAX_VIDEOS`. */
-  private async ensure(info: VideoInfo, ops: WriteOp[]): Promise<VideoRecord> {
-    const now = this.now();
+  /** The record refreshed, or undefined when the video has none. */
+  private async refreshed(info: VideoInfo): Promise<VideoRecord | undefined> {
     const have = await this.db.getVideo(info.key);
-    if (have) {
-      return {
-        ...have,
-        lastSeen: now,
-        title: cleanTitle(info.title) || have.title,
-        durationSec: info.durationSec ?? have.durationSec,
-        framesUnavailable: have.framesUnavailable || info.framesUnavailable,
-      };
-    }
+    if (!have) return undefined;
+    return {
+      ...have,
+      lastSeen: this.now(),
+      title: cleanTitle(info.title) || have.title,
+      durationSec: info.durationSec ?? have.durationSec,
+      framesUnavailable: have.framesUnavailable || info.framesUnavailable,
+    };
+  }
+
+  /** A new record, with the least recently seen deleted beyond `MAX_VIDEOS`. */
+  private async create(info: VideoInfo, ops: WriteOp[]): Promise<VideoRecord> {
+    const now = this.now();
     const all = await this.db.listVideos();
     const oldest = [...all].sort((a, b) => a.lastSeen - b.lastSeen);
     for (const v of oldest.slice(0, Math.max(0, all.length - MAX_VIDEOS + 1))) ops.push({ op: 'deleteVideo', key: v.key });
@@ -260,8 +294,12 @@ export class HistoryStore {
     };
   }
 
-  /** Stores a sentence; null when it is a duplicate (D3). Returns its sequence number. */
-  addSentence(info: VideoInfo, s: NewSentence): Promise<number | null> {
+  /**
+   * Stores a sentence and returns its sequence number; null when it is a duplicate, or when it would need a new record
+   * and `mayCreate` says no. A translated sentence replaces a stored untranslated one of the same target language
+   * (keeping its sequence number). The first sentence of a video creates its record, with the frames held for it.
+   */
+  addSentence(info: VideoInfo, s: NewSentence, opts: { mayCreate?: () => boolean } = {}): Promise<number | null> {
     return this.serial(async () => {
       const entry: NewSentence = {
         ...s,
@@ -269,9 +307,24 @@ export class HistoryStore {
         translated: s.translated === null ? null : clip(s.translated, MAX_TEXT_CHARS),
       };
       const rows = await this.db.sentences(info.key);
-      if (rows.some((r) => isDuplicate(r, entry))) return null;
+      const same = rows.filter((r) => isDuplicate(r, entry));
+      const have = await this.refreshed(info);
+      if (same.length > 0) {
+        const untranslated = same.find((r) => r.translated === null);
+        if (entry.translated === null || same.some((r) => r.translated !== null) || !untranslated || !have) return null;
+        await this.db.write([
+          { op: 'putSentence', row: { ...entry, videoKey: info.key, seq: untranslated.seq } },
+          { op: 'putVideo', video: have },
+        ]);
+        return untranslated.seq;
+      }
       const ops: WriteOp[] = [];
-      const v = await this.ensure(info, ops);
+      let v: VideoRecord;
+      if (have) v = have;
+      else {
+        if (opts.mayCreate && !opts.mayCreate()) return null;
+        v = await this.create(info, ops);
+      }
       const seq = v.nextSeq;
       ops.push({ op: 'putSentence', row: { ...entry, videoKey: v.key, seq } });
       const next: VideoRecord = {
@@ -280,6 +333,17 @@ export class HistoryStore {
         sentences: rows.length + 1,
         targets: v.targets.includes(entry.targetLang) ? v.targets : [...v.targets, entry.targetLang],
       };
+      if (!have) {
+        // the frames that came before the first sentence (D3), without repeats (D7)
+        const kept: NewFrame[] = [];
+        for (const h of this.held) {
+          if (h.key !== v.key || info.framesUnavailable || kept.length >= MAX_FRAMES) continue;
+          if (kept.some((k) => isDuplicateFrame(k, h.frame))) continue;
+          kept.push(h.frame);
+          ops.push({ op: 'putFrame', row: { ...h.frame, videoKey: v.key, seq: next.nextSeq++ } });
+        }
+        next.frames = kept.length;
+      }
       // the oldest stored first
       for (const r of rows.slice(0, Math.max(0, rows.length + 1 - MAX_SENTENCES))) {
         ops.push({ op: 'deleteSentence', videoKey: v.key, seq: r.seq });
@@ -287,13 +351,14 @@ export class HistoryStore {
       }
       ops.push({ op: 'putVideo', video: next });
       await this.db.write(ops);
+      if (!have) this.held = this.held.filter((h) => h.key !== v.key);
       return seq;
     });
   }
 
   /**
-   * Sets a stored sentence's start once the listening wait is known. A sentence that then turns out to be a duplicate
-   * of another is removed.
+   * Sets a stored sentence's start once the listening wait is known. When it then turns out to be a duplicate of
+   * another row, one of the two is removed: the untranslated one when the other is translated, else this one.
    */
   setStart(key: string, seq: number, videoSec: number | null): Promise<'set' | 'removed' | 'missing'> {
     return this.serial(async () => {
@@ -302,30 +367,52 @@ export class HistoryStore {
       const v = await this.db.getVideo(key);
       if (!row || !v) return 'missing';
       const updated: SentenceRow = { ...row, videoSec };
-      if (rows.some((r) => r.seq !== seq && isDuplicate(r, updated))) {
+      const other = rows.find((r) => r.seq !== seq && isDuplicate(r, updated));
+      if (other) {
+        const dropOther = other.translated === null && updated.translated !== null;
         await this.db.write([
-          { op: 'deleteSentence', videoKey: key, seq },
+          { op: 'deleteSentence', videoKey: key, seq: dropOther ? other.seq : seq },
+          ...(dropOther ? [{ op: 'putSentence' as const, row: updated }] : []),
           { op: 'putVideo', video: { ...v, sentences: Math.max(0, rows.length - 1) } },
         ]);
-        return 'removed';
+        return dropOther ? 'set' : 'removed';
       }
       await this.db.write([{ op: 'putSentence', row: updated }]);
       return 'set';
     });
   }
 
-  /** Stores a key frame; false when the video already has `MAX_FRAMES`. */
+  /**
+   * Stores a key frame of a video that has a record; true when written. A frame within 2 s of a stored one (D7), or
+   * beyond `MAX_FRAMES`, is not kept. A frame of a video without a record is held in memory (at most
+   * `MAX_HELD_FRAMES` in all, newest kept) until the video's first sentence is stored (D3).
+   */
   addFrame(info: VideoInfo, f: NewFrame): Promise<boolean> {
     return this.serial(async () => {
-      const ops: WriteOp[] = [];
-      const v = await this.ensure(info, ops);
+      const v = await this.refreshed(info);
+      if (!v) {
+        this.held = [...this.held, { key: info.key, frame: f }].slice(-MAX_HELD_FRAMES);
+        return false;
+      }
       if (v.frames >= MAX_FRAMES) return false;
+      if ((await this.db.frames(info.key)).some((r) => isDuplicateFrame(r, f))) return false;
       const seq = v.nextSeq;
-      ops.push({ op: 'putFrame', row: { ...f, videoKey: v.key, seq } });
-      ops.push({ op: 'putVideo', video: { ...v, nextSeq: seq + 1, frames: v.frames + 1 } });
-      await this.db.write(ops);
+      await this.db.write([
+        { op: 'putFrame', row: { ...f, videoKey: v.key, seq } },
+        { op: 'putVideo', video: { ...v, nextSeq: seq + 1, frames: v.frames + 1 } },
+      ]);
       return true;
     });
+  }
+
+  /** Forgets the frames held for videos without a record (a new or ended session, "Remember" or frames turned off). */
+  dropHeld(): void {
+    this.held = [];
+  }
+
+  /** Number of frames held in memory (for tests). */
+  get heldFrames(): number {
+    return this.held.length;
   }
 
   /**

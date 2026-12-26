@@ -1,6 +1,6 @@
 // The history in the extension's own IndexedDB (database `samjhao`), shared by the service worker and the side view.
 // Content scripts cannot open it: it belongs to the extension's origin. Records never leave the browser.
-import type { FrameRow, HistoryBackend, SentenceRow, VideoRecord, WriteOp } from './history.js';
+import { applyAll, type FrameRow, type HistoryBackend, type SentenceRow, type VideoRecord, type WriteOp } from './history.js';
 
 const DB_NAME = 'samjhao';
 const DB_VERSION = 1;
@@ -78,7 +78,7 @@ export const idbBackend: HistoryBackend = {
     const videos = tx.objectStore(VIDEOS);
     const sentences = tx.objectStore(SENTENCES);
     const frames = tx.objectStore(FRAMES);
-    for (const o of ops) {
+    const apply = (o: WriteOp): void => {
       switch (o.op) {
         case 'putVideo':
           videos.put(o.video);
@@ -98,6 +98,13 @@ export const idbBackend: HistoryBackend = {
           frames.delete(ofVideo(o.key));
           break;
       }
+    };
+    try {
+      // a `put` that throws at once (a value that cannot be cloned, a bad key) aborts the whole batch
+      applyAll(ops, apply, () => tx.abort());
+    } catch (e) {
+      await ended.catch(() => undefined);
+      throw e;
     }
     await ended;
   },

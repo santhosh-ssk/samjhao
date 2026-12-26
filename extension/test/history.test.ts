@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   HistoryStore,
   MAX_FRAMES,
+  MAX_HELD_FRAMES,
   MAX_SENTENCES,
   MAX_VIDEOS,
+  applyAll,
   cutTime,
   exportDoc,
   exportName,
@@ -15,8 +17,10 @@ import {
   timeline,
   type NewSentence,
   type VideoInfo,
+  type WriteOp,
 } from '../src/history.js';
 import { coverageLine, coveredSeconds, historyReader, mergeCoverage } from '../src/history-read.js';
+import { MAX_NEW_RECORDS, mayCreateRecord, noteCreated } from '../src/history-state.js';
 import { MemoryBackend } from './fake-history.js';
 
 const info = (key = 'youtube:abcdefghijk', extra: Partial<VideoInfo> = {}): VideoInfo => ({
@@ -52,13 +56,51 @@ function setup(start = 1_000) {
 // ---- D3 duplicates ----
 
 test('isDuplicate: same source text within 2 s of start (or of cut time)', () => {
-  const a = { source: 'Hello there.', videoSec: 10, videoEndSec: 12 };
-  assert.equal(isDuplicate(a, { source: 'Hello there.', videoSec: 11.5, videoEndSec: 20 }), true);
-  assert.equal(isDuplicate(a, { source: ' Hello there. ', videoSec: 12, videoEndSec: 30 }), true, '2 s exactly, spaces trimmed');
-  assert.equal(isDuplicate(a, { source: 'Hello there.', videoSec: 12.5, videoEndSec: 30 }), false);
-  assert.equal(isDuplicate(a, { source: 'Hello there!', videoSec: 10, videoEndSec: 12 }), false, 'other text');
-  assert.equal(isDuplicate(a, { source: 'Hello there.', videoSec: 30, videoEndSec: 13 }), true, 'cut times close');
+  const a = { source: 'Hello there.', targetLang: 'hi-IN', videoSec: 10, videoEndSec: 12 };
+  assert.equal(isDuplicate(a, { ...a, source: 'Hello there.', videoSec: 11.5, videoEndSec: 20 }), true);
+  assert.equal(isDuplicate(a, { ...a, source: ' Hello there. ', videoSec: 12, videoEndSec: 30 }), true, '2 s exactly, spaces trimmed');
+  assert.equal(isDuplicate(a, { ...a, source: 'Hello there.', videoSec: 12.5, videoEndSec: 30 }), false);
+  assert.equal(isDuplicate(a, { ...a, source: 'Hello there!', videoSec: 10, videoEndSec: 12 }), false, 'other text');
+  assert.equal(isDuplicate(a, { ...a, source: 'Hello there.', videoSec: 30, videoEndSec: 13 }), true, 'cut times close');
   assert.equal(isDuplicate({ ...a, videoSec: null, videoEndSec: null }, { ...a, videoSec: null, videoEndSec: null }), false, 'no video time: never a duplicate');
+  assert.equal(isDuplicate(a, { ...a, targetLang: 'ta-IN' }), false, 'another target language is not a duplicate (D2)');
+});
+
+// ---- round 2, D2: duplicates per target language (R2, confirmed) ----
+
+test('R2: an untranslated row, then Hindi, then Tamil gives two translated rows and Tamil coverage', async () => {
+  const { store, reader } = setup();
+  assert.equal(await store.addSentence(info(), sentence(10, 'One.', { translated: null })), 0);
+  assert.equal(await store.addSentence(info(), sentence(10.5, 'One.')), 0, 'the Hindi translation replaces the untranslated row');
+  assert.equal(await store.addSentence(info(), sentence(11, 'One.', { targetLang: 'ta-IN', translated: 'ta:One.' })), 1, 'Tamil is kept beside Hindi');
+  const rows = await reader.getSentences(info().key);
+  assert.deepEqual(rows.map((r) => [r.targetLang, r.translated]), [['hi-IN', 'hi:One.'], ['ta-IN', 'ta:One.']]);
+  assert.equal((await reader.getVideo(info().key))?.sentences, 2);
+  assert.deepEqual((await reader.getVideo(info().key))?.targets, ['hi-IN', 'ta-IN']);
+  assert.ok((await reader.coverage(info().key, 'ta-IN')).length > 0, 'Tamil coverage above zero');
+  // the same sentence again, translated or not, is a duplicate in both languages
+  assert.equal(await store.addSentence(info(), sentence(10, 'One.')), null);
+  assert.equal(await store.addSentence(info(), sentence(10, 'One.', { targetLang: 'ta-IN', translated: null })), null);
+  assert.equal((await reader.getVideo(info().key))?.sentences, 2);
+});
+
+test('coverage counts only translated rows of the asked language', async () => {
+  const { store, reader } = setup();
+  await store.addSentence(info(), sentence(10, 'A.', { targetLang: 'ta-IN', translated: null }));
+  assert.deepEqual(await reader.coverage(info().key, 'ta-IN'), []);
+  await store.addSentence(info(), sentence(10, 'A.'));
+  assert.deepEqual(await reader.coverage(info().key, 'ta-IN'), [], 'a Hindi row does not cover Tamil');
+  assert.deepEqual(await reader.coverage(info().key, 'hi-IN'), [[10, 12]]);
+});
+
+test('setStart keeps the translated row when two rows of one language meet', async () => {
+  const { store, reader } = setup();
+  await store.addSentence(info(), sentence(10, 'One.', { translated: null, videoEndSec: 13 }));
+  const seq = await store.addSentence(info(), sentence(16, 'One.', { videoEndSec: 16 }));
+  assert.equal(seq, 1);
+  assert.equal(await store.setStart(info().key, 1, 10.5), 'set', 'the translated row stays, the untranslated one goes');
+  assert.deepEqual((await reader.getSentences(info().key)).map((r) => [r.seq, r.translated]), [[1, 'hi:One.']]);
+  assert.equal((await reader.getVideo(info().key))?.sentences, 1);
 });
 
 test('starting the same video again adds to its record; re-watching a part does not duplicate it', async () => {
@@ -115,6 +157,10 @@ test('startFromHeard subtracts the listening wait, never below 0', () => {
   assert.equal(startFromHeard(null, 3_000), null);
   assert.equal(startFromHeard(50, Number.NaN), 50);
   assert.equal(startFromHeard(50, -1), 50);
+  // round 2 (D5): the listening wait at the playback rate
+  assert.equal(startFromHeard(100, 4_000, 2), 92);
+  assert.equal(startFromHeard(100, 4_000, 0.5), 98);
+  assert.equal(startFromHeard(100, 4_000, Number.NaN), 96, 'a bad rate counts as 1');
 });
 
 // ---- D7 limits and clean-up ----
@@ -180,6 +226,8 @@ test('at most 5,000 sentences per video: the oldest are dropped', async () => {
 
 test('frames: at most 300 per video, then none; framesUnavailable is recorded', async () => {
   const { db, store, reader } = setup();
+  // round 2 (D3): a frame never creates the record; the first sentence does
+  await store.addSentence(info(), sentence(1, 'x'));
   for (let i = 0; i < MAX_FRAMES; i++) assert.equal(await store.addFrame(info(), frame(i * 5)), true);
   assert.equal(await store.addFrame(info(), frame(9_999)), false);
   assert.equal(db.frameRows.size, MAX_FRAMES);
@@ -205,6 +253,124 @@ test('a new record takes title (cut to 200), site, duration and framesUnavailabl
   assert.equal(v?.framesUnavailable, true);
   assert.equal(v?.firstSeen, 5_000);
   assert.equal(v?.durationSec, 1120);
+});
+
+// ---- round 2, D3: records only from sentences; at most 5 new records a minute (R3) ----
+
+test('frames never create a record: held in memory (10 at most, newest kept) and written with the first sentence', async () => {
+  const { db, store, reader } = setup();
+  for (let i = 0; i < 12; i++) assert.equal(await store.addFrame(info(), frame(i * 5)), false);
+  assert.equal(db.videos.size + db.frameRows.size, 0, 'nothing written');
+  assert.equal(store.heldFrames, MAX_HELD_FRAMES);
+  await store.updateVideo(info());
+  assert.equal(db.videos.size, 0, 'a video time never creates one either');
+  assert.equal(await store.addSentence(info(), sentence(3, 'First.')), 0);
+  const frames = await reader.getFrames(info().key);
+  assert.deepEqual(frames.map((f) => f.videoSec), [10, 15, 20, 25, 30, 35, 40, 45, 50, 55], 'the two oldest were dropped');
+  const v = await reader.getVideo(info().key);
+  assert.equal(v?.frames, 10);
+  assert.equal(v?.nextSeq, 11, 'sentence 0, frames 1-10');
+  assert.equal(store.heldFrames, 0);
+});
+
+test('held frames of a video whose sentence never comes are dropped', async () => {
+  const { db, store } = setup();
+  await store.addFrame(info('a:1'), frame(1));
+  await store.addFrame(info('b:2'), frame(1));
+  await store.addSentence(info('b:2'), sentence(1, 'x'));
+  assert.equal(db.frameRows.size, 1, 'only b:2 frame');
+  assert.equal(store.heldFrames, 1);
+  store.dropHeld();
+  await store.addSentence(info('a:1'), sentence(1, 'y'));
+  assert.equal(db.frameRows.size, 1, 'a:1 frame was dropped');
+});
+
+test('R3: a page changing link and picture every few seconds leaves the 50 stored videos in place', async () => {
+  const { db, store, reader, tick } = setup();
+  for (let i = 0; i < MAX_VIDEOS; i++) {
+    tick(1_000);
+    await store.addSentence(info(`old:${i}`), sentence(1, `s${i}`));
+  }
+  const before = (await reader.listVideos()).map((v) => v.key).sort();
+  // a new link and a new picture every two seconds for ten minutes, with video times
+  for (let i = 0; i < 300; i++) {
+    tick(2_000);
+    await store.addFrame(info(`evil:${i}`), frame(i));
+    await store.updateVideo(info(`evil:${i}`));
+  }
+  assert.deepEqual((await reader.listVideos()).map((v) => v.key).sort(), before, 'no record created, none evicted');
+  assert.equal(db.frameRows.size, 0);
+  // with speech too: at most five new records in a minute
+  let created: number[] = [];
+  const now = (): number => 2_000_000;
+  for (let i = 0; i < 20; i++) {
+    let ok = false;
+    await store.addSentence(info(`talk:${i}`), sentence(1, `t${i}`), {
+      mayCreate: () => (ok = mayCreateRecord(created, now())),
+    });
+    if (ok) created = noteCreated(created, now());
+  }
+  const keys = (await reader.listVideos()).map((v) => v.key);
+  assert.equal(keys.filter((k) => k.startsWith('talk:')).length, MAX_NEW_RECORDS);
+  assert.equal(keys.filter((k) => k.startsWith('old:')).length, MAX_VIDEOS - MAX_NEW_RECORDS);
+  assert.equal(mayCreateRecord(created, now() + 59_999), false, 'still within the minute');
+  assert.equal(mayCreateRecord(created, now() + 60_000), true, 'the minute has passed');
+  // an existing record takes further sentences whatever the limit
+  assert.equal(await store.addSentence(info('talk:0'), sentence(30, 'more'), { mayCreate: () => false }), 1);
+});
+
+// ---- round 2, D7: frame duplicates ----
+
+test('a frame within 2 s of a stored frame of the same video is not stored again', async () => {
+  const { db, store } = setup();
+  await store.addSentence(info(), sentence(1, 'x'));
+  assert.equal(await store.addFrame(info(), frame(30)), true);
+  assert.equal(await store.addFrame(info(), frame(31.5)), false, 'a re-watch of the same picture');
+  assert.equal(await store.addFrame(info(), frame(28)), false, '2 s exactly');
+  assert.equal(await store.addFrame(info(), frame(32.5)), true);
+  await store.addSentence(info('other:1'), sentence(1, 'y'));
+  assert.equal(await store.addFrame(info('other:1'), frame(30)), true, 'another video');
+  assert.equal(db.videos.get(info().key)?.frames, 2);
+  // held frames are judged among themselves too
+  await store.addFrame(info('new:1'), frame(5));
+  await store.addFrame(info('new:1'), frame(6));
+  await store.addSentence(info('new:1'), sentence(1, 'z'));
+  assert.equal(db.videos.get('new:1')?.frames, 1);
+});
+
+// ---- round 2, R9: batch abort ----
+
+test('a put that throws at once aborts the whole batch', async () => {
+  const { db, store } = setup();
+  await store.addSentence(info(), sentence(1, 'x'));
+  db.throwOn = (o) => o.op === 'putVideo';
+  // putSentence comes before putVideo in the batch: it must not stay
+  await assert.rejects(store.addSentence(info(), sentence(10, 'y')));
+  db.throwOn = null;
+  assert.equal(db.aborts, 1);
+  assert.equal(db.sentenceRows.size, 1);
+  assert.equal(db.videos.get(info().key)?.sentences, 1);
+});
+
+test('applyAll calls abort and passes the error on', () => {
+  const applied: string[] = [];
+  let aborted = 0;
+  const ops: WriteOp[] = [
+    { op: 'deleteSentence', videoKey: 'k', seq: 1 },
+    { op: 'deleteVideo', key: 'bad' },
+    { op: 'deleteSentence', videoKey: 'k', seq: 2 },
+  ];
+  const apply = (o: WriteOp): void => {
+    if (o.op === 'deleteVideo') throw new Error('DataCloneError');
+    applied.push(o.op);
+  };
+  assert.throws(() => applyAll(ops, apply, () => aborted++), /DataCloneError/);
+  assert.equal(aborted, 1);
+  assert.deepEqual(applied, ['deleteSentence'], 'stopped at the throw');
+  // an abort that itself throws (transaction already finished) still passes the first error on
+  assert.throws(() => applyAll(ops, apply, () => { throw new Error('InvalidStateError'); }), /DataCloneError/);
+  applyAll(ops.slice(0, 1), apply, () => aborted++);
+  assert.equal(aborted, 1, 'no abort without a throw');
 });
 
 // ---- D11 read interface and coverage ----
