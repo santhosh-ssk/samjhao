@@ -243,7 +243,7 @@ Relay to client:
 |---|---|
 | `{"type":"ready","userId","remainingSeconds","voice","maxMinutes"}` | the call is open; `voice` is false when `TTS_MODEL` is empty or `lang` is not in `TTS_LANGS` (then no audio is sent and each step is shown for `estMs`) |
 | `{"type":"heard","text","final"}` | what speech-to-text heard from the microphone (partials may shrink or change) |
-| `{"type":"turn_start","turn"}` | an answer begins |
+| `{"type":"turn_start","turn"}` | an answer begins; `turn` counts the `begin` and `ask` messages the relay received (1, 2, …, one cancelled before it started included), so the client can tell which request it answers |
 | `{"type":"step","turn","id","say","draws","estMs"}` | one line of the answer: `say` (at most 220 characters) and 0 to 4 checked drawing commands; `id` rises across the call; `estMs` = characters ÷ `TTS_CHARS_PER_SEC` × 1000 |
 | `{"type":"audio_start","id","sampleRate"}`, binary frames, `{"type":"audio_end","id"[,"error"]}` | the step's speech, framed as on `/live` (4-byte big-endian step id + PCM16LE); `error` is `tts_failed` and the call goes on |
 | `{"type":"turn_end","turn","reason"}` | `done` (the chat ended and all the turn's speech requests are over), `interrupted`, `error` (chat failed or timed out) or `limit` |
@@ -298,6 +298,10 @@ Metering and limits (no Sarvam call without its metering):
 - The call ends with `error` `limit` at `EXPLAIN_MAX_MINUTES` (checked every 5 s and before each turn) or when an
   answer beyond `EXPLAIN_MAX_TURNS` is asked for; an answer running then gets `turn_end` `limit`.
 - A call holds one concurrency slot (`MAX_CONCURRENT`, shared with `/live`). Usage is written every 30 s and at the end.
+- The per-user free allowance is audio minutes only (microphone seconds here, tab audio on `/live`). Chat tokens and
+  speech characters are recorded per user and count toward the daily and total rupee budgets, but no per-user cap
+  applies to them: a user typing questions without a microphone is limited by `EXPLAIN_MAX_TURNS`,
+  `EXPLAIN_MAX_MINUTES`, `MAX_CONCURRENT` and the overall budgets. A per-user rupee cap is a later decision.
 
 Logs carry counts and timings only, never audio, transcript, question or answer text, or the key: `explain_start`
 (user, lang, voice, persona position), `explain_turn` (turn, steps, reason), `chat_failed` (error kind and status),

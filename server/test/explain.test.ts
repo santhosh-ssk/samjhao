@@ -459,6 +459,36 @@ test('explain: 20 s without a first byte, or 45 s in total, end the turn with er
   await r.close();
 });
 
+test('explain: the 12th step aborts the chat request (nothing more is paid for); the turn still ends done', async () => {
+  let chatClosed = false;
+  const chatty: Handler = (req, res) => {
+    res.writeHead(200);
+    res.write(Array.from({ length: 14 }, (_, i) => delta(`{"say":"line ${i}"}\n`)).join(''));
+    req.socket.on('close', () => (chatClosed = true));
+  };
+  const r = await rig([chatty]);
+  const c = await start(r, 'lang=gu-IN');
+  c.send({ type: 'begin' });
+  const end = await c.waitFor((m) => m['type'] === 'turn_end');
+  assert.equal(end['reason'], 'done');
+  assert.equal(c.events.filter((e) => e['type'] === 'step').length, 12);
+  await until(() => chatClosed, 'chat request aborted');
+  assert.equal(r.logs.filter((l) => l['event'] === 'chat_failed').length, 0);
+  await r.close();
+});
+
+test('explain: a microphone frame past the user allowance ends the call with quota', async () => {
+  const r = await rig([], { env: { USER_FREE_MINUTES: '0.034' } }); // 2.04 s
+  const c = await start(r, 'lang=gu-IN');
+  c.ws.send(Buffer.alloc(16_000), { binary: true });
+  await until(() => r.stt.frames.length === 1, 'first frame forwarded');
+  for (let i = 0; i < 5; i++) c.ws.send(Buffer.alloc(16_000), { binary: true });
+  assert.equal((await c.waitFor((m) => m['type'] === 'error'))['code'], 'quota');
+  await sleep(50);
+  assert.ok(r.stt.frames.reduce((a, b) => a + b, 0) <= 64_000, 'never more than the allowance forwarded');
+  await r.close();
+});
+
 test('explain: a failed speech request sends audio_end with an error and the answer goes on', async () => {
   const tts: TtsHandler = (res, _body, n) => {
     if (n <= 2) {

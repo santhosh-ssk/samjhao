@@ -231,7 +231,7 @@ function intDef(env: Env, name: string, def: number): number {
   return n;
 }
 
-/** Reads the Explain call's settings; the model name comes only from the environment. */
+/** Reads the Explain call's settings; the model name comes only from the environment (or the defaults file). */
 function loadExplain(
   env: Env,
 ): Pick<

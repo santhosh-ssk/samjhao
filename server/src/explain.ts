@@ -420,6 +420,7 @@ export class ExplainCall {
       return void this.shutdown('limit');
     }
     const turn: TurnState = {
+      // turns are numbered by the begin / ask messages received, so the client knows which request a turn answers
       n: ++this.turnNo,
       user,
       ctl: new AbortController(),
@@ -459,7 +460,7 @@ export class ExplainCall {
     }
     if (turn.cancelled || this.shuttingDown) return;
     if (refusal !== null) {
-      this.send({ type: 'turn_end', turn: turn.n, reason: 'limit' });
+      this.send({ type: 'turn_end', turn: turn.n, reason: LIMIT_CODES.has(refusal) ? 'limit' : 'error' });
       this.current = null;
       return void this.shutdown(refusal);
     }
