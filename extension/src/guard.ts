@@ -82,11 +82,18 @@ export function mayRecord(senderTabId: unknown, session: { state: string; tabId:
   return session.state === 'live' && session.tabId !== null && senderTabId === session.tabId;
 }
 
+/** Highest playback rate accepted (browsers allow at most 16). */
+export const MAX_PLAYBACK_RATE = 16;
+
 export interface VideoTime {
   currentTime: number;
   duration: number | null;
   paused: boolean;
   framesUnavailable: boolean;
+  /** An advertisement plays in the video element (YouTube): nothing is stored meanwhile. Only when true. */
+  ad?: true;
+  /** Only when reported. */
+  playbackRate?: number;
 }
 
 /** A `videoTime` message from a content script, or null when anything is missing, mistyped or out of range. */
@@ -94,7 +101,18 @@ export function parseVideoTime(m: unknown): VideoTime | null {
   if (!isObj(m) || m.type !== 'videoTime' || !isSec(m.currentTime) || typeof m.paused !== 'boolean') return null;
   if (m.duration !== null && !(isSec(m.duration) && m.duration > 0)) return null;
   if (m.framesUnavailable !== undefined && typeof m.framesUnavailable !== 'boolean') return null;
-  return { currentTime: m.currentTime, duration: m.duration, paused: m.paused, framesUnavailable: m.framesUnavailable === true };
+  if (m.ad !== undefined && typeof m.ad !== 'boolean') return null;
+  const rate = m.playbackRate;
+  const rateOk = typeof rate === 'number' && Number.isFinite(rate) && rate > 0 && rate <= MAX_PLAYBACK_RATE;
+  if (rate !== undefined && !rateOk) return null;
+  return {
+    currentTime: m.currentTime,
+    duration: m.duration,
+    paused: m.paused,
+    framesUnavailable: m.framesUnavailable === true,
+    ...(m.ad === true ? { ad: true as const } : {}),
+    ...(typeof rate === 'number' ? { playbackRate: rate } : {}),
+  };
 }
 
 export interface FrameReport {

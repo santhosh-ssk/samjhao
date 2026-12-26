@@ -117,6 +117,31 @@ test('parseVideoTime: numbers in range and a boolean, nothing else', () => {
   }
 });
 
+test('parseVideoTime: the optional advertisement flag and playback rate are type-checked (round 2)', () => {
+  const ok = { to: 'background', type: 'videoTime', currentTime: 12.5, duration: 600, paused: false };
+  assert.deepEqual(parseVideoTime({ ...ok, ad: true, playbackRate: 1.5 }), {
+    currentTime: 12.5,
+    duration: 600,
+    paused: false,
+    framesUnavailable: false,
+    ad: true,
+    playbackRate: 1.5,
+  });
+  assert.equal(parseVideoTime({ ...ok, ad: false })?.ad, undefined, 'only true is kept');
+  for (const bad of [
+    { ...ok, ad: 'yes' },
+    { ...ok, ad: 1 },
+    { ...ok, playbackRate: 0 },
+    { ...ok, playbackRate: -1 },
+    { ...ok, playbackRate: 17 },
+    { ...ok, playbackRate: Number.POSITIVE_INFINITY },
+    { ...ok, playbackRate: '2' },
+    { ...ok, playbackRate: null },
+  ]) {
+    assert.equal(parseVideoTime(bad), null, JSON.stringify(bad));
+  }
+});
+
 test('parseFrame: a JPEG data URL of at most 200 KB and at most 480×960', () => {
   const jpeg = `data:image/jpeg;base64,/9j/${'A'.repeat(998)}==`;
   const ok = { to: 'background', type: 'frame', videoSec: 30, width: 480, height: 270, dataUrl: jpeg };

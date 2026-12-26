@@ -349,6 +349,8 @@ function showStored(video: VideoRecord | null, sentences: SentenceRow[], frames:
 let transcriptLoad = 0;
 function refreshTranscript(): void {
   if (!useStored()) {
+    // a stored-transcript load still running (for example when "Remember" was just turned off) is not shown
+    transcriptLoad++;
     stored = { video: null, sentences: [] };
     showSession();
     return;

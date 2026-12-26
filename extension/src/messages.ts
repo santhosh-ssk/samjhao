@@ -259,6 +259,10 @@ export interface VideoTimeMessage {
   paused: boolean;
   /** The page's video cannot be read (protected or cross-origin): no frames will come from this page. */
   framesUnavailable?: boolean;
+  /** An advertisement plays in the video element (YouTube): sent only while true. */
+  ad?: boolean;
+  /** The video's playback rate, sent only when it is not 1. */
+  playbackRate?: number;
 }
 
 export interface FrameMessage {

@@ -35,6 +35,20 @@ function youtubeId(u: URL): string | null {
   return id !== null && YOUTUBE_ID.test(id) ? id : null;
 }
 
+/** The parts of a video element `youtubeAdShowing` reads. */
+interface ClosestElement {
+  closest(selectors: string): { classList: { contains(token: string): boolean } } | null;
+}
+
+/**
+ * YouTube plays an advertisement in the same video element as the video; meanwhile its player element carries the
+ * class `ad-showing`. A page on any other site is never treated as showing one.
+ */
+export function youtubeAdShowing(host: string, video: ClosestElement): boolean {
+  if (!YOUTUBE_HOSTS.has(host.toLowerCase())) return false;
+  return video.closest('.html5-video-player')?.classList.contains('ad-showing') === true;
+}
+
 /** The video key of a page link, or null for a link that is not http(s) or not a valid URL. */
 export function videoKeyOf(raw: unknown): VideoKey | null {
   if (typeof raw !== 'string' || raw.length > MAX_URL_CHARS) return null;

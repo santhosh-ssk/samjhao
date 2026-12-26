@@ -80,7 +80,16 @@ function main(): () => void {
   const capture = new HistoryCapture({
     send: (msg) => void guard(() => chrome.runtime.sendMessage(msg satisfies ToBackground)),
   });
-  const updateCapture = (): void => capture.setActive(stateHere() === 'live' && settings.remember, settings.keepFrames);
+  // nothing is remembered from an incognito tab; the service worker refuses its reports in any case
+  const incognito = ((): boolean => {
+    try {
+      return chrome.extension?.inIncognitoContext === true;
+    } catch {
+      return false;
+    }
+  })();
+  const updateCapture = (): void =>
+    capture.setActive(stateHere() === 'live' && settings.remember && !incognito, settings.keepFrames);
   const applySettings = (s: Settings): void => {
     settings = s;
     overlay.setSettings(s);

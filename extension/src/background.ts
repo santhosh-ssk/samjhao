@@ -7,13 +7,19 @@ import {
   HISTORY_KEY,
   HISTORY_REV_KEY,
   addPending,
+  addSample,
+  mayCreateRecord,
   nextPage,
+  noteCreated,
   pageChanged,
   parseHistoryState,
+  reportedPage,
+  sentenceStamp,
+  storesHistory,
   takePending,
   type HistoryState,
 } from './history-state.js';
-import { HistoryStore, cutTime, startFromHeard } from './history.js';
+import { HistoryStore, startFromHeard } from './history.js';
 import { idbBackend } from './history-idb.js';
 import {
   IDLE_SESSION,
@@ -155,31 +161,49 @@ function jpegBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: 'image/jpeg' });
 }
 
-/** Stores a final of the live session for the current video, stamped with the video's time (D5). */
+/**
+ * Stores a final of the live session, stamped with the video and video time of the moment it was cut (D5): not
+ * during an advertisement, not from an incognito tab, and at most `MAX_NEW_RECORDS` new videos a minute.
+ */
 async function recordSentence(s: Stored, e: RelayFinal): Promise<void> {
   if (!(await currentSettings()).remember || e.source.text.trim() === '') return;
   const h = await getHistory();
-  if (h.sessionId === null || h.sessionId !== s.sessionId || h.page === null) return;
+  if (h.sessionId === null || h.sessionId !== s.sessionId || h.incognito || h.page === null) return;
   const now = Date.now();
-  const endSec = cutTime(h.time, now);
+  const stamp = sentenceStamp(h, now, e.translateMs);
+  if (stamp === null) return;
+  const { page, endSec, rate } = stamp;
+  let created = false;
   const seq = await history
-    .addSentence(h.page, {
-      videoSec: endSec, // until the listening wait is known
-      videoEndSec: endSec,
-      wallTime: now,
-      sourceLang: e.source.lang,
-      source: e.source.text,
-      targetLang: e.translated?.lang ?? s.targetLang,
-      translated: e.translated?.text ?? null,
-      ...(e.part ? { part: e.part } : {}),
-    })
+    .addSentence(
+      page,
+      {
+        videoSec: endSec, // until the listening wait is known
+        videoEndSec: endSec,
+        wallTime: now,
+        sourceLang: e.source.lang,
+        source: e.source.text,
+        targetLang: e.translated?.lang ?? s.targetLang,
+        translated: e.translated?.text ?? null,
+        ...(e.part ? { part: e.part } : {}),
+      },
+      {
+        // a page changing its link every few seconds must not fill the history with records (D3)
+        mayCreate: () => (created = mayCreateRecord(h.created, now)),
+      },
+    )
     .catch((err: unknown) => {
       logHistoryError('sentence')(err);
       return null;
     });
   if (seq === null) return;
-  historyChanged(h.page.key);
-  if (endSec !== null) await setHistory({ pending: addPending(h.pending, { id: e.id, key: h.page.key, seq, endSec }) });
+  historyChanged(page.key);
+  const patch: Partial<HistoryState> = {};
+  if (created) patch.created = noteCreated(h.created, now);
+  if (endSec !== null) {
+    patch.pending = addPending(h.pending, { id: e.id, key: page.key, seq, endSec, ...(rate !== undefined ? { rate } : {}) });
+  }
+  if (Object.keys(patch).length > 0) await setHistory(patch);
 }
 
 async function getSession(): Promise<Stored> {
@@ -322,8 +346,16 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
   await setTranscript(emptyTranscript());
   await chrome.storage.session.set({ [TIMING_KEY]: [] });
   await chrome.storage.session.remove(VOICE_STATS_KEY);
-  // when the tab's link is not visible, nothing is stored until the content script's first `videoTime` names the page
-  await setHistory({ ...EMPTY_HISTORY_STATE, sessionId, page: nextPage(null, tab?.url, tab?.title, null, false) });
+  // when the tab's link is not visible, nothing is stored until the content script's first `videoTime` names the page;
+  // with "Remember" off or in an incognito tab, no link or title is kept at all
+  const incognito = !storesHistory(tab);
+  history.dropHeld();
+  await setHistory({
+    ...EMPTY_HISTORY_STATE,
+    sessionId,
+    incognito,
+    page: settings.remember && !incognito ? nextPage(null, tab?.url, tab?.title, null, false) : null,
+  });
   // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
     ...IDLE,
@@ -353,7 +385,10 @@ async function stopSession(): Promise<void> {
   await closeOffscreen();
   // the page stays: it is the side view's current video
   const h = await getHistory();
-  if (h.sessionId !== null) await setHistory({ sessionId: null, time: null, pending: [] });
+  history.dropHeld();
+  if (h.sessionId !== null) {
+    await setHistory({ sessionId: null, time: null, samples: [], prevPage: null, pending: [], created: [] });
+  }
   const s = await getSession();
   if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null || s.voiceFellBack) {
     await setSession({
@@ -448,19 +483,39 @@ function onMessage(
     case 'videoTime': {
       const tabId = sender.tab?.id;
       const t = parseVideoTime(msg);
-      if (!t) return;
+      // the tab's link and title: after an in-page navigation `sender.url` is still the page first loaded (D1)
+      const link = reportedPage(sender);
+      if (!t || !link) return;
       void serial(async () => {
         const s = await getSession();
         if (!mayRecord(tabId, s)) return;
         const h = await getHistory();
-        if (h.sessionId === null || h.sessionId !== s.sessionId) return;
+        if (h.sessionId === null || h.sessionId !== s.sessionId || h.incognito) return;
+        // with "Remember" off no link or title is kept
+        if (!(await currentSettings()).remember) return;
         // a page firing `seeked` in a loop costs at most five writes a second
         const now = Date.now();
         if (h.time !== null && now - h.time.at >= 0 && now - h.time.at < MIN_REPORT_MS) return;
-        // the top frame's own address: on a single-page site it follows the video being watched
-        const page = nextPage(h.page, sender.url, sender.tab?.title, t.duration, t.framesUnavailable);
-        await setHistory({ page, time: { sec: t.currentTime, durationSec: t.duration, paused: t.paused, at: now } });
-        if (page && pageChanged(h.page, page) && (await currentSettings()).remember) {
+        // an advertisement's length is not the video's (D6)
+        const duration = t.ad ? null : t.duration;
+        const page = nextPage(h.page, link.url, link.title, duration, t.framesUnavailable);
+        const moved = page !== null && h.page !== null && page.key !== h.page.key;
+        const time = { sec: t.currentTime, durationSec: duration, paused: t.paused, at: now, ...(t.ad ? { ad: true } : {}) };
+        const sample = page && {
+          at: now,
+          sec: t.currentTime,
+          key: page.key,
+          ...(t.playbackRate !== undefined ? { rate: t.playbackRate } : {}),
+          ...(t.ad ? { ad: true } : {}),
+        };
+        await setHistory({
+          page,
+          prevPage: moved ? h.page : h.prevPage,
+          time,
+          samples: sample ? addSample(h.samples, sample) : h.samples,
+        });
+        // refreshes a record that exists; never creates one (D3)
+        if (page && pageChanged(h.page, page)) {
           void history.updateVideo(page).then(() => historyChanged(page.key), logHistoryError('video'));
         }
       });
@@ -469,7 +524,8 @@ function onMessage(
     case 'frame': {
       const tabId = sender.tab?.id;
       const f = parseFrame(msg);
-      if (!f) return;
+      const link = reportedPage(sender);
+      if (!f || !link) return;
       void serial(async () => {
         const s = await getSession();
         if (!mayRecord(tabId, s)) return;
@@ -478,10 +534,14 @@ function onMessage(
         const h = await getHistory();
         const now = Date.now();
         // the content script keeps frames at least 4 s apart; a little slack for message delays
-        if (h.sessionId === null || h.sessionId !== s.sessionId || h.page === null) return;
+        if (h.sessionId === null || h.sessionId !== s.sessionId || h.incognito || h.page === null) return;
+        // no pictures of an advertisement (D6)
+        if (h.time?.ad) return;
         if (Math.abs(now - h.lastFrameAt) < MIN_GAP_MS - 500) return;
+        // the video the tab shows now (D1); a link that names no video keeps the known one
+        const page = nextPage(h.page, link.url, link.title, null, false);
+        if (page === null) return;
         await setHistory({ lastFrameAt: now });
-        const page = h.page;
         const blob = jpegBlob(f.dataUrl);
         void history
           .addFrame(page, { videoSec: f.videoSec, wallTime: now, width: f.width, height: f.height, blob })
@@ -544,7 +604,7 @@ function onMessage(
         await setHistory({ pending: rest });
         if (!(await currentSettings()).remember) return;
         void history
-          .setStart(p.key, p.seq, startFromHeard(p.endSec, t.heardMs))
+          .setStart(p.key, p.seq, startFromHeard(p.endSec, t.heardMs, p.rate))
           .then(() => historyChanged(p.key), logHistoryError('start'));
       });
       return;
@@ -635,7 +695,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const before = mergeSettings(changes[SETTINGS_KEY].oldValue);
   const after = mergeSettings(changes[SETTINGS_KEY].newValue);
   settingsCache = after;
+  if (!after.remember || !after.keepFrames) history.dropHeld();
   void serial(async () => {
+    // "Remember" turned off: the link, title and times of the live video are not kept either (R10)
+    if (before.remember && !after.remember && (await getHistory()).page !== null) {
+      await setHistory({ page: null, prevPage: null, time: null, samples: [], pending: [] });
+    }
     const s = await getSession();
     const langsChanged = after.sourceLang !== s.sourceLang || after.targetLang !== s.targetLang;
     if (!isActive(s)) {
