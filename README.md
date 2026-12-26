@@ -228,23 +228,72 @@ video while live, and follows the page into fullscreen. Clicking it opens the si
 
 The **side view** (`sidepanel.html`) holds every control. At the top: Start/Stop and the status line ("Live · English
 (detected) → Tamil", remaining free minutes, error messages). Start/Stop acts on the active tab of the side view's
-window; a session on another tab is shown as "Live on another tab", with Stop. Below are five tabs: **Settings**
-(selected first), **Sketch**, **Transcript**, **Explain** and **Quiz**. Settings holds "Spoken language" (Auto-detect
+window; a session on another tab is shown as "Live on another tab", with Stop. Below are six tabs: **Settings**
+(selected first), **Sketch**, **Transcript**, **Explain**, **Quiz** and **History**. Settings holds "Spoken language" (Auto-detect
 first, sent as `source`), "Subtitles in" (default Hindi, sent as `target`), a "Subtitles on video" switch (on by
 default; off hides the subtitle box only, the round button stays), "Audio" ("Original", the default, or "Translated
-voice"), subtitle size, "Original volume" and a link to the Options page. Changes are saved at once and apply to a
+voice"), subtitle size, "Original volume", the switches "Remember transcripts and key frames on this device" and
+"Keep key frames" (both on by default; see [History](#history-stored-on-this-device)) and a link to the Options
+page. Changes are saved at once and apply to a
 live session at once. Under "Audio", with "Translated voice", a **Voice** dropdown lists the personas the relay
 offered in its last `ready` (kept in `chrome.storage.session`; before any it shows a disabled "Start once to load
 voices"). The choice is the setting `voiceSpeaker` (`''` = the relay's default) and is sent as `&speaker=`; changing
 it while live reconnects and clears the playback queue. If the saved persona is not in a new list (or the relay
 answers `bad_speaker`), the setting goes back to `''` and the status reads "That voice isn't available now; using the
-default." until Stop. A language, voice or audio change reconnects to the relay and keeps the capture. **Transcript** lists
-the current session's sentences in order, each with the original small and dim above the translation (the original
-alone when there is none), newest at the bottom; it follows the newest line unless you scroll up, when a "Jump to
-latest" button appears. "Copy" puts the translated lines on the clipboard as plain text and "Clear" empties the list.
-The list (at most 500 sentences, the oldest dropped) is kept by the service worker in `chrome.storage.session`, which
-content scripts cannot read, and is emptied when a new session starts. Sketch, Explain and Quiz are placeholders
-("Coming soon").
+default." until Stop. A language, voice or audio change reconnects to the relay and keeps the capture. **Transcript** shows
+the current video's stored transcript (all sessions on it, not only this one) in video-time order, each line with its
+video time as `m:ss` and the original small and dim above the translation (the original alone when there is none),
+with the stored key frames as 120 px thumbnails at their time; it follows the newest line unless you scroll up, when
+a "Jump to latest" button appears. "Copy" puts the lines on the clipboard as plain text (`m:ss` and the translation),
+"Export" downloads one JSON file with the video record and its sentences, "Export with frames" adds the frames as
+data URLs, and "Clear this video" (pressed twice) deletes the video's stored record. With "Remember" off it shows,
+as before, only the current session's sentences, kept by the service worker in `chrome.storage.session` (at most
+500, emptied when a new session starts), and Clear empties that list. **History** is described below. Sketch,
+Explain and Quiz are placeholders ("Coming soon").
+
+### History (stored on this device)
+
+With "Remember transcripts and key frames on this device" on (the default), the extension remembers each video it
+subtitles, **in this browser only**: the extension's own IndexedDB database `samjhao`, opened by the service worker
+and the side view. Nothing is uploaded, there is no server or database for it, and the page's address and title are
+never sent to the relay. `chrome.storage.local` still holds only settings. No new permission is needed.
+
+What is stored, per video (one record per normalised link: `youtube:<video id>` for `watch?v=`, `youtu.be/`,
+`/shorts/` and `/embed/` links; for other pages origin + path + query, without the fragment and the `utm_*`, `si`,
+`feature`, `t` and `start` parameters):
+
+- the record: link as first seen, tab title (at most 200 characters), site, first and last seen, duration when known,
+  subtitle languages used, sentence and frame counts, and `framesUnavailable` when the picture cannot be read;
+- each sentence: the video time it began (`videoSec`) and was cut (`videoEndSec`), the wall-clock time, spoken
+  language and text, subtitle language and translation (or none), and `part` (`sentence` or `clause`);
+- key frames (with "Keep key frames" on): JPEG at most 480 px wide (quality 0.6) with their video time.
+
+How: while a session is live, the content script reports the video's `currentTime`, `duration` and `paused` once a
+second and on seeked / play / pause. The service worker writes each sentence to IndexedDB as soon as its `final`
+arrives, stamped with the latest reported time; when the relay's `timing` for it arrives, its start becomes that time
+minus `heardMs` (a page with no usable video, or no report in the last 5 s, gives no time). Starting the same video
+again adds to its record; a sentence with the same source text within 2 s of a stored one is not stored again. Once
+a second while playing, the content script draws a 32×18 greyscale thumbnail and keeps a frame only when it differs
+from the last kept one by more than 12 (of 255) on average, never less than 4 s after the last one, at most 300 per
+video. A cross-origin video that cannot be read stops the frames for that page and sets `framesUnavailable`
+(protected video draws black: at most one black frame is kept); the transcript still works.
+
+Limits: at most 50 videos (adding a 51st deletes the one seen least recently, with its sentences and frames), 5,000
+sentences per video (the oldest dropped), 300 frames per video (then no new ones).
+
+The **History** tab lists the stored videos, newest first: title, site, date, sentence and frame counts, languages,
+and how much of the video has stored subtitles in the current "Subtitles in" language ("Hindi subtitles stored for
+6:40 of 18:40"; ranges less than 3 s apart are merged). "Open" opens the link in a new tab, "View" shows its
+transcript in the Transcript tab.
+
+How to delete: "Delete" on a History row, "Clear this video" in the Transcript tab, or "Delete all" at the bottom of
+History (each asks once more: press again within 4 s). A video's record, sentences and frames go in one transaction.
+Removing the extension deletes the database too. Turning "Remember" off stops all writing (what is stored stays until
+deleted); "Keep key frames" off stops new frames.
+
+For the later Explain feature, `history-read.ts` is the read interface: `getVideo(key)`, `listVideos()`,
+`getSentences(key, fromSec?, toSec?)`, `getFrames(key, fromSec?, toSec?)`, `nearestFrame(key, sec)` and
+`coverage(key, targetLang)` (the merged `[fromSec, toSec]` ranges with translated sentences in that language).
 
 Translated voice: with "Translated voice" the extension adds `&voice=1` to the relay URL. When the relay answers
 `ready` with `voice: true`, the speech is played in the offscreen document and the original audio is turned down to at
@@ -307,9 +356,14 @@ time. The extension makes no network calls other than the WebSocket to the relay
 check), and sends nothing about the page.
 
 Protection against the page: a web page can make its content script send messages, so the content script may send
-only `getState` and `openSidePanel`, and writes no settings; the service worker answers only those from a tab, and only
-from the top frame of an active page (not one being prerendered or held in the back/forward cache; such a page asks
-again once it is shown). `start`, `stop` and `clearTranscript` are
+only `getState`, `openSidePanel`, `videoTime` and `frame`, and writes no settings; the service worker answers only
+those from a tab, and only from the top frame of an active page (not one being prerendered or held in the
+back/forward cache; such a page asks again once it is shown). `videoTime` and `frame` are ignored unless a session is
+live on that very tab, and are type-checked and capped: times are finite numbers from 0 to 1,000,000 s, a frame is a
+`data:image/jpeg;base64,` URL of at most 200 KB whose bytes start like a JPEG, at most 480×960, and the service worker
+keeps frames at least 3.5 s apart whatever arrives. Stored titles and text are shown with `textContent` only; the
+only URLs made from stored data are object URLs of frames the extension stored, and "Open" accepts only http(s)
+links. `start`, `stop`, `clearTranscript`, `deleteVideo` and `deleteAllVideos` are
 accepted only from the side view, offscreen events (`offscreenStatus`, `offscreenRelay`, `offscreenTiming`,
 `offscreenVoiceStats`) only from
 the offscreen document, and the offscreen document
@@ -324,4 +378,8 @@ the relay message parser (including audio, streamed speech and timing), the voic
 while the voice speaks), the streamed-speech scheduler (order, lead, missing `audio_end`, backlog, 60 s cap, reset,
 the first sentence after `ready`, ids with gaps, its counts and drop reasons), the voice counts (reporting rules,
 `client_stats`, stored values, the side view line),
-the frame parser and PCM conversion, the timing join and delay line, the transcript list (order, cap, clear, plain-text export), the language list and the built manifest; the extension itself is loaded and tried in Chrome on the host.
+the frame parser and PCM conversion, the timing join and delay line, the transcript list (order, cap, clear, plain-text export), the language list and the built manifest,
+and the history (on an in-memory store in place of IndexedDB): link normalisation, the duplicate rule, the frame keep
+rule on synthetic thumbnails, time stamping, the `videoTime` / `frame` guard, eviction and cascade delete, coverage
+and the covered-time figure, the export shape, `m:ss` and the read interface; the extension itself is loaded and
+tried in Chrome on the host.
