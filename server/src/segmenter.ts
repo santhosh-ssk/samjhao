@@ -1,16 +1,23 @@
 const END_MARKS = /[.?!।]$/;
 const BOUNDARY = /[.?!।](?=\s+\S)/g;
 /** A clause mark (`,` `;` `:` or a dash) followed by whitespace and at least one more word. */
-const CLAUSE_MARK = /(?:[,;:—–]|\s-)(?=\s+[\p{L}\p{N}])/gu;
+const CLAUSE_MARK = /(?:[,;:—–]|\s-)(?=\s+[\p{L}\p{M}\p{N}])/gu;
 const MIN_PARTIAL_PIECE = 20;
 const REPEAT_LIMIT = 25;
 const CARRY_LIMIT = 40;
 const MAX_TAIL = 240;
 const MIN_COMMA_PIECE = 60;
-const WORD = /[\p{L}\p{N}'’-]+/gu;
+/** Letters with their combining marks (an Indic vowel sign or virama) and the joiners used inside Indic words. */
+const WORD = /[\p{L}\p{M}\p{N}\u{200C}\u{200D}'’-]+/gu;
 const MAX_ALIGN_DISTANCE = 40;
 const SKIP_LEAD = /[\s,.;:?!।]/;
-const HAS_WORD = /[\p{L}\p{N}]/u;
+const HAS_WORD = /[\p{L}\p{M}\p{N}]/u;
+/** Punctuation left in front of a piece when its first word is dropped as a repeat. */
+const LEAD_PUNCT = /^[\s,.;:?!।—–-]+/u;
+/** A piece that ends in a word, not punctuation. */
+const ENDS_IN_WORD = /[\p{L}\p{M}\p{N}]$/u;
+/** Longest run of carried words dropped when the new text starts with the same words. */
+const MAX_OVERLAP_WORDS = 3;
 /** Words a clause cut needs at least. */
 const CLAUSE_MIN_WORDS = 4;
 /** Pending words the wait limit needs before it cuts, and the newest words it leaves for the service to revise. */
@@ -38,12 +45,18 @@ export interface SegmenterOptions {
 }
 
 interface Word {
+  /** Lower case without apostrophes or hyphens, the key words are compared by. */
   text: string;
+  start: number;
   end: number;
 }
 
 function words(s: string): Word[] {
-  return [...s.matchAll(WORD)].map((m) => ({ text: m[0].toLowerCase(), end: m.index + m[0].length }));
+  return [...s.matchAll(WORD)].map((m) => ({
+    text: m[0].toLowerCase().replace(/['’-]/g, ''),
+    start: m.index,
+    end: m.index + m[0].length,
+  }));
 }
 
 /** Words with a letter or digit (a lone ` - ` is not a word). */
@@ -53,7 +66,13 @@ const realWords = (s: string): Word[] => words(s).filter((w) => HAS_WORD.test(w.
 export class Segmenter {
   private readonly prefixes = new Map<number, string>();
   private lastEmitted = '';
+  /** The utterance the last piece was emitted in. */
+  private lastIdx: number | undefined;
   private carried = '';
+  /** The utterance the carried fragment was heard in. */
+  private carriedFrom: number | undefined;
+  /** Utterances that have their final: a late partial for one is ignored. */
+  private readonly finalised = new Set<number>();
   /** The latest partial has words after the last cut. */
   private partialLeft = false;
   private readonly clauseMinChars: number;
@@ -75,6 +94,7 @@ export class Segmenter {
   }
 
   partialPieces(utteranceIdx: number, text: string): Piece[] {
+    if (this.finalised.has(utteranceIdx)) return [];
     if (this.latest !== undefined && this.latest.idx !== utteranceIdx) this.pendingSince = undefined;
     this.latest = { idx: utteranceIdx, text };
     const out = this.partial(utteranceIdx, text);
@@ -117,13 +137,16 @@ export class Segmenter {
     }
     cut ??= this.waitCut(tail, now);
     if (cut === null) {
-      this.prefixes.set(utteranceIdx, text.slice(0, offset));
+      // The emitted prefix never shrinks: a partial cut back to fewer words keeps the stored one.
+      const kept = this.prefixes.get(utteranceIdx) ?? '';
+      const revised = text.slice(0, offset);
+      if (realWords(revised).length >= realWords(kept).length) this.prefixes.set(utteranceIdx, revised);
       return [];
     }
     this.prefixes.set(utteranceIdx, text.slice(0, offset + cut.at));
     this.pendingSince = HAS_WORD.test(tail.slice(cut.at)) ? now : undefined;
     const piece = tail.slice(0, cut.at).trim();
-    return piece === '' ? [] : [this.emit(this.withCarried(piece), cut.part)];
+    return piece === '' ? [] : this.emit(this.withCarried(piece), cut.part, utteranceIdx);
   }
 
   /** The first (or last) clause mark at or after `from` whose piece is long enough. */
@@ -156,14 +179,16 @@ export class Segmenter {
   finalPieces(utteranceIdx: number, text: string): Piece[] {
     const offset = this.start(utteranceIdx, text);
     this.prefixes.delete(utteranceIdx);
+    this.finalised.add(utteranceIdx);
     this.partialLeft = false;
     if (this.latest?.idx === utteranceIdx) this.latest = undefined;
     this.pendingSince = undefined;
     const rest = text.slice(offset).trim();
     if (rest === '') return [];
     if (rest.length < REPEAT_LIMIT && this.lastEmitted.endsWith(rest)) return [];
-    if (END_MARKS.test(rest)) return [this.emit(this.withCarried(rest), 'sentence')];
-    if (rest.length >= CARRY_LIMIT) return [this.emit(this.withCarried(rest), 'sentence')];
+    if (END_MARKS.test(rest)) return this.emit(this.withCarried(rest), 'sentence', utteranceIdx);
+    if (rest.length >= CARRY_LIMIT) return this.emit(this.withCarried(rest), 'sentence', utteranceIdx);
+    if (this.carried === '') this.carriedFrom = utteranceIdx;
     this.carried = this.withCarried(rest);
     return [];
   }
@@ -181,6 +206,8 @@ export class Segmenter {
       cut = -1;
       for (const m of tail.slice(0, MAX_TAIL + 1).matchAll(/\s/g)) cut = m.index;
       if (cut <= 0) cut = MAX_TAIL;
+      // no whitespace at all: never cut between a letter and its combining mark
+      while (cut > 1 && /[\p{M}\u{200C}\u{200D}]/u.test(tail.charAt(cut))) cut--;
     }
     return { at: cut, part: 'clause' };
   }
@@ -191,10 +218,7 @@ export class Segmenter {
 
   flushPieces(): Piece[] {
     if (this.carried === '') return [];
-    const out = this.carried;
-    this.carried = '';
-    this.lastEmitted = out;
-    return [{ text: out, part: 'sentence' }];
+    return this.emit(this.carried, 'sentence', this.carriedFrom);
   }
 
   // Start of the un-emitted text in `text`, following the service's revisions of the emitted prefix.
@@ -237,20 +261,59 @@ export class Segmenter {
       const end = next !== undefined && next.text.charAt(0) === last.text.charAt(0) ? next.end : tw[k]!.end;
       if (near(end)) return end;
     }
+    // The word before the last emitted one was revised ("ideas but" to "identities. But"): align on the last emitted
+    // word alone, so it is not said again; only at about its old word position (a later copy may be new speech).
+    if (last !== undefined) {
+      const k = match([last], tw, prefix.length);
+      if (k >= 0 && near(tw[k]!.end) && Math.abs(k - (pw.length - 1)) <= 1) return tw[k]!.end;
+    }
     let pos = Math.min(prefix.length, text.length);
     while (pos < text.length && !/\s/.test(text.charAt(pos))) pos++;
     return pos;
   }
 
   private withCarried(piece: string): string {
-    return this.carried === '' ? piece : `${this.carried} ${piece}`;
+    return joinCarry(this.carried, piece);
   }
 
-  private emit(text: string, part: Part): Piece {
+  /** `idx`: the utterance the piece was cut from. A lone word repeating the previous piece's last word is dropped. */
+  private emit(text: string, part: Part, idx: number | undefined): Piece[] {
+    const fromCarry = this.carried !== '';
+    const source = fromCarry ? this.carriedFrom : idx;
     this.carried = '';
-    this.lastEmitted = text;
-    return { text, part };
+    this.carriedFrom = undefined;
+    // Only after a piece cut between words (wait limit, word cut, a long final, a carry), where a revised word can move
+    // the alignment; after punctuation the repeat is spoken ("…of that. That", "very, very").
+    const repeatable = (fromCarry || source === this.lastIdx) && ENDS_IN_WORD.test(this.lastEmitted);
+    const out = repeatable ? dropRepeat(this.lastEmitted, text) : text;
+    this.lastIdx = idx;
+    if (out === '') return [];
+    this.lastEmitted = out;
+    return [{ text: out, part }];
   }
+}
+
+/** `piece` without its first word when that equals the last word of `prev` ('' if nothing is left). */
+function dropRepeat(prev: string, piece: string): string {
+  const last = realWords(prev).at(-1);
+  const first = realWords(piece)[0];
+  if (last === undefined || first === undefined || last.text !== first.text) return piece;
+  const rest = piece.slice(first.end).replace(LEAD_PUNCT, '');
+  return HAS_WORD.test(rest) ? rest : '';
+}
+
+/** `carry` and `piece` joined, without the carry's last 1 to 3 words when `piece` starts with the same words. */
+function joinCarry(carry: string, piece: string): string {
+  if (carry === '') return piece;
+  const cw = realWords(carry);
+  const pw = realWords(piece);
+  for (let n = Math.min(MAX_OVERLAP_WORDS, cw.length, pw.length); n >= 1; n--) {
+    const tail = cw.slice(-n);
+    if (!tail.every((w, j) => w.text === pw[j]!.text)) continue;
+    const head = carry.slice(0, tail[0]!.start).trimEnd();
+    return HAS_WORD.test(head) ? `${head} ${piece}` : piece;
+  }
+  return `${carry} ${piece}`;
 }
 
 const texts = (pieces: Piece[]): string[] => pieces.map((p) => p.text);

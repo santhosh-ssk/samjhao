@@ -394,3 +394,116 @@ test('SEGMENT_CLAUSE_MIN_CHARS=0 reproduces round 2 on the round 2 fixtures', ()
   const out = s.onPartial(0, 'wordy '.repeat(50).trim());
   assert.ok(out.length === 1 && out[0]!.length <= 240 && out[0]!.endsWith('wordy'));
 });
+
+// ---- round 5: review fixes (no word spoken twice, no split Indic word) ----
+
+test('R1: a carried word repeated at the start of the next utterance is said once', () => {
+  const { s } = clocked();
+  const f0 = 'Something resolves these as representing the same idea. But';
+  assert.deepEqual(s.onPartial(0, f0), ['Something resolves these as representing the same idea.']);
+  assert.deepEqual(s.onFinal(0, f0), [], '"But" is carried');
+  const out = s.onPartial(1, 'But something in that crazy smart visual cortex resolves these. And');
+  assert.deepEqual(out, ['But something in that crazy smart visual cortex resolves these.']);
+  assert.equal(out[0]!.match(/\bbut\b/gi)?.length, 1);
+});
+
+test('R1: an overlap of up to 3 words is dropped from the carry, case and punctuation ignored', () => {
+  const { s } = clocked();
+  assert.deepEqual(s.onFinal(0, 'and then so we'), []);
+  assert.deepEqual(s.onFinal(1, 'So, we went home.'), ['and then So, we went home.']);
+});
+
+test('R1: a carry that does not overlap is joined unchanged', () => {
+  const { s } = clocked();
+  assert.deepEqual(s.onFinal(0, 'and to feel like you'), []);
+  assert.deepEqual(s.onFinal(1, 'Know what it means.'), ['and to feel like you Know what it means.']);
+});
+
+test('R2: a revised word before the last cut word does not repeat it in the next piece', () => {
+  const { s, clock } = clocked();
+  assert.deepEqual(s.partialPieces(0, 'Other images as their own distinct ideas but if I'), []);
+  clock.t = 6_001;
+  const first = s.tickPieces().map((p) => p.text);
+  assert.deepEqual(first, ['Other images as their own distinct ideas but']);
+  const final = 'Other images as their own distinct identities. But if I told you, hey, sit down.';
+  const rest = s.onFinal(0, final);
+  assert.deepEqual(rest, ['if I told you, hey, sit down.']);
+  assert.ok(!/^but\b/i.test(rest[0]!), 'no piece starts with "But" after a piece ending in "but"');
+  // every word of the final after the revised one is emitted exactly once
+  const said = [...first, ...rest].join(' ').toLowerCase().match(/[a-z]+/g)!;
+  for (const w of ['other', 'images', 'as', 'their', 'own', 'distinct', 'but', 'if', 'i', 'told', 'you', 'hey', 'sit', 'down']) {
+    assert.equal(said.filter((x) => x === w).length, 1, w);
+  }
+});
+
+test('R2: a carry repeating the last word of the previous piece is not said again', () => {
+  const { s } = clocked();
+  assert.deepEqual(s.onFinal(0, 'We looked at the data from every region but'), ['We looked at the data from every region but']);
+  assert.deepEqual(s.onFinal(1, 'But'), []);
+  assert.deepEqual(s.flush(), [], 'the lone repeated "But" is dropped');
+});
+
+test('R2: a genuine repeat is kept, inside one piece and after a full sentence', () => {
+  const { s } = clocked();
+  assert.deepEqual(s.onPartial(0, 'This is very very good. And'), ['This is very very good.']);
+  const { s: s2 } = clocked();
+  assert.deepEqual(s2.onPartial(0, 'I really do know all of that. That'), ['I really do know all of that.']);
+  assert.deepEqual(s2.onPartial(0, 'I really do know all of that. That is why we went. So'), ['That is why we went.']);
+  const { s: s3 } = clocked();
+  assert.deepEqual(s3.onPartial(0, 'I think the film that we watched yesterday was very, very good indeed and'), [
+    'I think the film that we watched yesterday was very,',
+  ]);
+  assert.deepEqual(s3.onFinal(0, 'I think the film that we watched yesterday was very, very good indeed and more.'), [
+    'very good indeed and more.',
+  ]);
+});
+
+test('R2: the last word alone aligns only near its old word position (a later copy is new speech)', () => {
+  const { s, clock } = clocked();
+  assert.deepEqual(s.partialPieces(0, 'So I am going to the big shop'), []);
+  clock.t = 6_001;
+  assert.deepEqual(s.tickPieces().map((p) => p.text), ['So I am going to the']);
+  assert.deepEqual(s.onFinal(0, 'So I am going into a shop near the market.'), ['shop near the market.']);
+});
+
+const HINDI = 'हमें यह समझना चाहिए कि दिमाग़ कैसे चीज़ों को पहचानता है और फिर आगे बढ़ता';
+const TAMIL = 'நாம் இந்த விஷயத்தை புரிந்து கொள்ள வேண்டும் என்று நான் நினைக்கிறேன் அதனால் தொடர்ந்து பார்ப்போம்';
+
+for (const [lang, run] of [['Hindi', HINDI], ['Tamil', TAMIL]] as const) {
+  test(`R3: the wait limit never splits a ${lang} word`, () => {
+    const { s, clock } = clocked();
+    const whole = new Set(run.split(' '));
+    const ws = run.split(' ');
+    const out: string[] = [];
+    // the run grows a word at a time, a second apart, with no punctuation
+    for (let n = 1; n <= ws.length; n++) {
+      clock.t = n * 1_000;
+      out.push(...s.onPartial(0, ws.slice(0, n).join(' ')));
+      out.push(...s.tickPieces().map((p) => p.text));
+    }
+    out.push(...s.onFinal(0, run), ...s.flush());
+    assert.ok(out.length >= 2, `the wait limit cut the run (${out.length} pieces)`);
+    for (const piece of out) for (const w of piece.split(' ')) assert.ok(whole.has(w), `"${w}" is a whole word of the input`);
+    assert.equal(out.join(' '), run, 'every word once, in order');
+  });
+}
+
+test('R4: a shorter partial does not shrink the emitted prefix', () => {
+  const { s } = clocked();
+  const a = 'But something in that crazy smart visual cortex resolves these, as the';
+  assert.deepEqual(s.onPartial(0, a), ['But something in that crazy smart visual cortex resolves these,']);
+  assert.deepEqual(s.onPartial(0, 'But something in that crazy smart visual'), []);
+  assert.deepEqual(s.onPartial(0, a), []);
+  assert.deepEqual(s.onPartial(0, `${a} same idea every time. And`), ['as the same idea every time.']);
+});
+
+test('R5: a late partial for an utterance that already has its final is ignored', () => {
+  const { s, clock } = clocked();
+  assert.deepEqual(s.onPartial(0, 'This is a full sentence. And the rest'), ['This is a full sentence.']);
+  assert.deepEqual(s.onFinal(0, 'This is a full sentence. And the rest of it.'), ['And the rest of it.']);
+  assert.deepEqual(s.onPartial(0, 'This is a full sentence. And the rest of it. So'), []);
+  assert.equal(s.hasPending(), false);
+  clock.t = 60_000;
+  assert.deepEqual(s.tickPieces(), []);
+  assert.deepEqual(s.onPartial(1, 'A new utterance starts here. Then'), ['A new utterance starts here.']);
+});
