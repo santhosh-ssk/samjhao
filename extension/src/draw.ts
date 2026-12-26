@@ -13,6 +13,24 @@ export type Color = (typeof COLORS)[number];
 const ID = /^[A-Za-z0-9_-]{1,24}$/;
 /** Path commands M L H V C S Q T A Z (either case), digits, `.`, `-`, `,` and spaces; nothing else. */
 const PATH = /^[MLHVCSQTAZmlhvcsqtaz0-9., -]+$/;
+const PATH_TOKEN = /[A-Za-z]|-?(?:\d+\.?\d*|\.\d+)/g;
+/** Relative commands and arcs: their numbers are offsets, radii and flags, not points on the board. */
+const PATH_FREE = /^[mlhvcsqtaA]$/;
+/** The largest number a relative or arc path may hold. */
+const PATH_FREE_MAX = 540;
+/** The numbers each absolute command takes, as x or y; the group repeats (more pairs after M are lines). */
+const PATH_ROLES: Readonly<Record<string, readonly ('x' | 'y')[]>> = {
+  M: ['x', 'y'],
+  L: ['x', 'y'],
+  T: ['x', 'y'],
+  H: ['x'],
+  V: ['y'],
+  C: ['x', 'y', 'x', 'y', 'x', 'y'],
+  S: ['x', 'y', 'x', 'y'],
+  Q: ['x', 'y', 'x', 'y'],
+  Z: [],
+  z: [],
+};
 
 interface Style {
   id?: string;
@@ -45,7 +63,37 @@ function cleanText(v: unknown, max: number): string | null {
 }
 
 /**
- * One drawing command, or null when it fails the rule. Numbers must be finite and are clamped to the 480×540 board;
+ * Path data (already through the character rule) with its numbers on the board: absolute commands are written again
+ * with every x and y clamped like any other number; a path using relative commands or arcs is kept as it is only when
+ * every number is within −540…540. Null when it fails (a wrong count of numbers, or a number too large).
+ */
+function cleanPath(d: string): string | null {
+  const tokens = d.match(PATH_TOKEN) ?? [];
+  const isCommand = (t: string): boolean => /^[A-Za-z]$/.test(t);
+  if (tokens.some((t) => PATH_FREE.test(t))) {
+    return tokens.every((t) => isCommand(t) || Math.abs(Number(t)) <= PATH_FREE_MAX) ? d.trim() : null;
+  }
+  const out: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const command = tokens[i++] as string;
+    const roles = PATH_ROLES[command];
+    if (!roles) return null;
+    const nums: number[] = [];
+    while (i < tokens.length && !isCommand(tokens[i] as string)) nums.push(Number(tokens[i++]));
+    if (roles.length === 0 ? nums.length > 0 : nums.length === 0 || nums.length % roles.length !== 0) return null;
+    out.push(command);
+    nums.forEach((n, k) => {
+      const v = roles[k % roles.length] === 'x' ? clamp(n, 0, BOARD_W) : clamp(n, 0, BOARD_H);
+      out.push(String(round(v)));
+    });
+  }
+  return out.join(' ');
+}
+
+/**
+ * One drawing command, or null when it fails the rule. Numbers must be finite and are clamped to the 480×540 board
+ * (path data too: `cleanPath`);
  * a bad `id` or `ref` drops the command; an unknown colour, a missing or bad `sw` or `size` takes its default.
  */
 export function validateDraw(raw: unknown): DrawCommand | null {
@@ -108,7 +156,8 @@ export function validateDraw(raw: unknown): DrawCommand | null {
     case 'path': {
       const d = raw.d;
       if (typeof d !== 'string' || d.length > MAX_PATH || !PATH.test(d) || !/^\s*[Mm]/.test(d)) return null;
-      return { t, ...style, d: d.trim() };
+      const clean = cleanPath(d);
+      return clean === null ? null : { t, ...style, d: clean };
     }
     case 'text': {
       const n = nums('x', 'y');

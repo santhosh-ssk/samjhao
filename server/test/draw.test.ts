@@ -20,7 +20,7 @@ test('draw: every command is accepted with defaults filled in and nothing extra 
     t: 'ellipse', color: 'red', sw: 3, cx: 100, cy: 100, rx: 60, ry: 20,
   });
   assert.deepEqual(validateDraw({ t: 'path', d: 'M 10 10 L 50,50 Q 60 70 80 90 Z', color: 'orange' }), {
-    t: 'path', color: 'orange', sw: 3, d: 'M 10 10 L 50,50 Q 60 70 80 90 Z',
+    t: 'path', color: 'orange', sw: 3, d: 'M 10 10 L 50 50 Q 60 70 80 90 Z',
   });
   assert.deepEqual(validateDraw({ t: 'text', x: 20, y: 40, text: 'F = m × a' }), {
     t: 'text', color: 'white', sw: 3, x: 20, y: 40, text: 'F = m × a', size: 20,
@@ -78,6 +78,27 @@ test('draw: the path character rule', () => {
     assert.equal(validateDraw({ t: 'path', d }), null, JSON.stringify(d));
   }
   assert.equal(validateDraw({ t: 'path', d: 42 }), null);
+});
+
+test('draw: path numbers are clamped to the board like every other number', () => {
+  const d = (raw: string): string | null => {
+    const c = validateDraw({ t: 'path', d: raw });
+    return c && c.t === 'path' ? c.d : null;
+  };
+  // absolute commands: each x to 0…480, each y to 0…540, written again with single spaces
+  assert.equal(d('M -50 10 L 9999 600 H -3 V 700 C 500 1 2 3 4 5 Z'), `M 0 10 L ${BOARD_W} ${BOARD_H} H 0 V ${BOARD_H} C ${BOARD_W} 1 2 3 4 5 Z`);
+  assert.equal(d('M10,20L30.25,40.04S1 2 3 4T5 6Q1 2 3 4z'), 'M 10 20 L 30.3 40 S 1 2 3 4 T 5 6 Q 1 2 3 4 z');
+  assert.equal(d('M 1 1 2 2 3 3'), 'M 1 1 2 2 3 3', 'more pairs after M are kept');
+  assert.equal(d('M -.5-.5 L 100000 .5'), `M 0 0 L ${BOARD_W} 0.5`);
+  // a wrong count of numbers drops the path
+  for (const bad of ['M 10', 'M 10 10 L 5', 'M 10 10 C 1 2 3 4', 'M 10 10 Z 5', 'M 10 10 H']) assert.equal(d(bad), null, bad);
+  // relative commands or arcs: kept as written only when every number is within −540…540
+  assert.equal(d('m 10 10 l -500 20 z'), 'm 10 10 l -500 20 z');
+  assert.equal(d('M 10 10 a 50 50 0 0 1 -540 540'), 'M 10 10 a 50 50 0 0 1 -540 540');
+  assert.equal(d('M 10 10 A 50 50 0 0 1 400 500'), 'M 10 10 A 50 50 0 0 1 400 500');
+  for (const bad of ['m 10 10 l 600 0', 'M 10 10 A 600 5 0 0 1 20 20', 'M 10 10 l 5 5 L 9999 0', 'm 541 0']) {
+    assert.equal(d(bad), null, bad);
+  }
 });
 
 test('draw: oversize values', () => {
