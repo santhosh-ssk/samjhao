@@ -1,9 +1,11 @@
 // Content script: finds the main video, draws the round "स" button and the subtitles over it, and renders what the
-// service worker relays. It sends nothing about the page anywhere, writes no settings, and sends only `getState`
-// and `openSidePanel`: everything else is controlled from the side view.
+// service worker relays. It writes no settings and sends only `getState` and `openSidePanel`, and, while a session is
+// live on this tab with "Remember" on, the video's time and key frames to the service worker (never anywhere else):
+// everything else is controlled from the side view.
+import { HistoryCapture } from './capture.js';
 import { fabVisible, type Rect } from './fab.js';
 import { IDLE_SESSION, isMessageTo, type ForwardedRelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
-import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
+import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, mergeSettings, type Settings } from './settings.js';
 import { SubtitleState } from './subtitles.js';
 import { HOST_ATTR, Overlay } from './ui.js';
 
@@ -72,6 +74,19 @@ function main(): () => void {
   /** This tab's session state, or null when the session is elsewhere. */
   const stateHere = (): Session['state'] | null => (thisTab ? session.state : null);
 
+  // ---- history: video time and key frames, while live here ----
+
+  let settings: Settings = { ...DEFAULT_SETTINGS };
+  const capture = new HistoryCapture({
+    send: (msg) => void guard(() => chrome.runtime.sendMessage(msg satisfies ToBackground)),
+  });
+  const updateCapture = (): void => capture.setActive(stateHere() === 'live' && settings.remember, settings.keepFrames);
+  const applySettings = (s: Settings): void => {
+    settings = s;
+    overlay.setSettings(s);
+    updateCapture();
+  };
+
   // ---- subtitles ----
 
   const render = (): void => {
@@ -109,6 +124,7 @@ function main(): () => void {
       render();
     }
     update();
+    updateCapture();
   };
 
   const onMessage = (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r: unknown) => void): void => {
@@ -129,7 +145,7 @@ function main(): () => void {
   // ---- settings (read only: the subtitle size and the subtitles switch) ----
 
   const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string): void => {
-    if (area === 'local' && changes[SETTINGS_KEY]) overlay.setSettings(mergeSettings(changes[SETTINGS_KEY].newValue));
+    if (area === 'local' && changes[SETTINGS_KEY]) applySettings(mergeSettings(changes[SETTINGS_KEY].newValue));
   };
 
   // ---- placement ----
@@ -183,6 +199,7 @@ function main(): () => void {
       video = next;
       if (video) resizeObserver.observe(video);
     }
+    capture.setVideo(video);
     const visible = fabVisible(video !== null, stateHere());
     if (visible) {
       // A fullscreen element hides everything outside it, so the host moves inside it and back.
@@ -217,6 +234,7 @@ function main(): () => void {
     stopped = true;
     watch(false);
     clearTimeout(subtitleTimer);
+    capture.stop();
     if (frame) cancelAnimationFrame(frame);
     resizeObserver.disconnect();
     document.removeEventListener('fullscreenchange', onFullscreen);
@@ -248,7 +266,7 @@ function main(): () => void {
     askState();
   }
   void guard(() => loadSettings()).then((s) => {
-    if (s && !stopped) overlay.setSettings(s);
+    if (s && !stopped) applySettings(s);
   });
 
   update();
