@@ -7,6 +7,8 @@ import { CONTEXT_MAX_SENTENCES, NO_CONTEXT_TEXT, buildContext, capLatest } from 
 import { askMessage, contextMessage, endedText, explainUrl, parseExplainEvent } from '../src/explain-messages.js';
 import { contextSource, type SourceInput } from '../src/explain-source.js';
 import { CancelToken, undoStart } from '../src/explain-start.js';
+import { StepStarts, type StepStartHooks } from '../src/step-starts.js';
+import { EXPLAIN_SCHEDULER_CAPS, StreamScheduler } from '../src/stream-player.js';
 import { acceptMessage } from '../src/guard.js';
 import type { SentenceRow } from '../src/history.js';
 import { parseContentVideoReply } from '../src/messages.js';
@@ -165,6 +167,97 @@ test('board: at most 150 elements, the oldest removed first', () => {
   // 160 drawn: the 10 oldest (steps 1 and 2, and half of step 3) went first
   assert.equal(frames[0]?.spec.attrs['x'], '2');
   assert.equal(frames[MAX_ELEMENTS - 1]?.spec.attrs['x'], '39');
+});
+
+// ---- board starts with the audio, not with its scheduling (round 2, F5) ----
+
+/** Hand-moved clocks: wall ms and the audio clock move together; timers fire in time order. */
+function handClock(): { clock: { ms: number; audio: number }; hooks: Pick<StepStartHooks, 'audioNow' | 'setTimer' | 'clearTimer'>; advance(ms: number): void } {
+  const clock = { ms: 0, audio: 10 };
+  let timers: Array<{ at: number; fn: () => void }> = [];
+  return {
+    clock,
+    hooks: {
+      audioNow: () => clock.audio,
+      setTimer: (fn, ms) => {
+        const t = { at: clock.ms + ms, fn };
+        timers.push(t);
+        return t;
+      },
+      clearTimer: (h) => (timers = timers.filter((t) => t !== h)),
+    },
+    advance(to) {
+      for (;;) {
+        const due = timers.filter((t) => t.at <= to).sort((a, b) => a.at - b.at)[0];
+        if (!due) break;
+        timers = timers.filter((t) => t !== due);
+        clock.ms = Math.max(clock.ms, due.at);
+        clock.audio = 10 + clock.ms / 1000;
+        due.fn();
+      }
+      clock.ms = to;
+      clock.audio = 10 + to / 1000;
+    },
+  };
+}
+
+test('board timing: a step starts when its audio plays (op.at), and the step before is completed only then', () => {
+  const h = handClock();
+  const plan = new BoardPlan(true);
+  const starts = new StepStarts({ ...h.hooks, start: (id) => plan.audioStart(id, h.clock.ms) });
+  const firstChunk = new Set<number>();
+  const s = new StreamScheduler({
+    audioNow: () => h.clock.audio,
+    nowMs: () => h.clock.ms,
+    play: (op) => {
+      if (firstChunk.has(op.id)) return;
+      firstChunk.add(op.id);
+      starts.scheduled(op.id, op.at);
+    },
+  }, EXPLAIN_SCHEDULER_CAPS);
+  plan.addStep(step(1, [T(1), T(2)], 3000));
+  plan.addStep(step(2, [T(3)], 1000));
+  s.start(1, 8000);
+  s.chunk(1, new Float32Array(3 * 8000)); // 3 s, scheduled after the 0.12 s lead
+  s.end(1);
+  s.start(2, 8000);
+  s.chunk(2, new Float32Array(8000));
+  s.end(2);
+  assert.equal(plan.currentSay(), '', 'scheduled is not playing');
+  h.advance(120);
+  assert.equal(plan.currentSay(), 'say 1');
+  // under 2 s left of step 1: step 2 is handed to the audio clock, to play at 13.12 s
+  h.advance(1_200);
+  s.tick();
+  assert.ok(starts.waiting(2));
+  assert.equal(plan.currentSay(), 'say 1', 'the caption stays with the speech that is playing');
+  assert.deepEqual(progress(plan.frame(1_200)), [0.72], 'step 1 still being drawn');
+  h.advance(3_119);
+  assert.equal(plan.currentSay(), 'say 1');
+  assert.ok(plan.frame(3_119)[1]!.progress < 1, 'step 1 not completed early');
+  h.advance(3_120);
+  assert.equal(plan.currentSay(), 'say 2');
+  assert.deepEqual(progress(plan.frame(3_120)), [1, 1, 0], 'step 1 completed exactly when step 2 starts');
+});
+
+test('board timing: audio already due starts at once; a late timer runs before the step ends; stop clears', () => {
+  const h = handClock();
+  const started: number[] = [];
+  const starts = new StepStarts({ ...h.hooks, start: (id) => started.push(id) });
+  starts.scheduled(1, 9.5); // in the past
+  assert.deepEqual(started, [1]);
+  starts.scheduled(2, 11);
+  starts.scheduled(2, 11); // once
+  starts.ended(2); // ended before its timer fired: started first
+  assert.deepEqual(started, [1, 2]);
+  h.advance(5_000);
+  assert.deepEqual(started, [1, 2], 'not started twice');
+  starts.scheduled(3, 20); // the audio clock is at 15 s now
+  assert.ok(starts.waiting(3));
+  starts.clear();
+  starts.ended(3);
+  h.advance(10_000);
+  assert.deepEqual(started, [1, 2], 'a stop cancels pending starts');
 });
 
 // ---- echo rule ----

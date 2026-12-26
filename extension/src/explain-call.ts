@@ -17,6 +17,7 @@ import {
 } from './explain-messages.js';
 import { LOCAL_CODES } from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
+import { StepStarts } from './step-starts.js';
 import {
   EXPLAIN_SCHEDULER_CAPS,
   StreamScheduler,
@@ -74,6 +75,7 @@ export class ExplainCall {
   private readonly ws: WebSocket;
   private readonly ctx: AudioContext;
   private readonly scheduler: StreamScheduler;
+  private readonly starts: StepStarts;
   private readonly echo = new EchoGuard();
   private readonly sources = new Set<AudioBufferSourceNode>();
   private readonly audio = new Map<number, StepAudio>();
@@ -102,6 +104,17 @@ export class ExplainCall {
 
   constructor(private readonly o: CallOptions) {
     this.ctx = new AudioContext();
+    // the board starts a step when its audio really plays (op.at), not when it is scheduled up to 2 s ahead
+    this.starts = new StepStarts({
+      audioNow: () => this.ctx.currentTime,
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      start: (id) => {
+        if (this.over) return;
+        o.board.audioStart(id);
+        this.refresh();
+      },
+    });
     // an answer's steps are never discarded for being behind (the /live caps would drop all but the latest few)
     this.scheduler = new StreamScheduler(
       {
@@ -109,8 +122,8 @@ export class ExplainCall {
         nowMs: () => performance.now(),
         play: (op) => this.play(op),
         onPlayStart: (id) => {
+          // the echo rule counts the step as the agent's from when it is scheduled
           this.echo.started(id, this.says.get(id) ?? '');
-          o.board.audioStart(id);
           this.refresh();
         },
         onDiscard: (id) => this.finishStep(id),
@@ -324,6 +337,7 @@ export class ExplainCall {
     const src = this.ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(this.ctx.destination);
+    if (a.startAt === null) this.starts.scheduled(op.id, op.at);
     a.startAt ??= op.at;
     a.lastEnd = op.at + buffer.duration;
     a.active++;
@@ -357,6 +371,7 @@ export class ExplainCall {
   private finishStep(id: number): void {
     this.audio.delete(id);
     this.echo.ended(id, performance.now());
+    this.starts.ended(id);
     this.o.board.audioEnd(id);
   }
 
@@ -376,6 +391,7 @@ export class ExplainCall {
     this.turn = -1;
     for (const id of this.audio.keys()) this.echo.ended(id, now);
     this.audio.clear();
+    this.starts.clear();
     this.scheduler.reset();
     for (const src of this.sources) {
       src.onended = null;
