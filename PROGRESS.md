@@ -113,6 +113,26 @@ Added:
     `bad_speaker`) falls back to `''` with a status line. The URL builder adds `&speaker=` only with voice and a valid id.
   - Offline tests for both sides. Not yet tried against Sarvam or in a browser.
 
+## 2026-12-26
+
+- Voice round 5, segmenter review fixes (live: 22 pieces voiced, none dropped, but the Tamil voice said "but, but"):
+  - A carried fragment loses its last 1 to 3 words when the next text starts with the same words (case and
+    punctuation ignored), so `But` + `But something…` is said once.
+  - When the word before the last emitted word is revised ("ideas but" to "identities. But"), alignment uses the last
+    emitted word alone (nearest occurrence, within one word of its old position) before falling back to character
+    position. As a last guard, after a piece that ends in a word (no punctuation), a next piece of the same utterance
+    (or starting with a carry) that starts with that word drops it. Repeats inside one piece and after punctuation
+    ("…of that. That is", "very, very") are kept.
+  - Independent review: two word-loss paths found and fixed before merge (single-word alignment jumping to a later
+    copy of the word; the guard dropping "very, very" across a comma cut).
+  - Words include combining marks (and the Indic joiners), so a wait-limit cut no longer splits a Hindi or Tamil word
+    such as `चाहिए`; a 240-character run without whitespace is not cut before a combining mark either.
+  - A partial shorter than the emitted text no longer moves the emitted point back (nothing said again on regrowth),
+    and a partial for an utterance that already has its final is ignored.
+  - README: `TTS_MODEL`, `TTS_SPEAKER` and `TTS_SPEAKERS` must be set together (a persona of another model fails
+    upstream with no other sign).
+  - Offline tests, one per finding. Not yet tried against Sarvam.
+
 Next:
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
 - Live test of streamed speech against Sarvam: confirm the stream answers raw `linear16` without a header, and read

@@ -53,7 +53,7 @@ Node 24, pnpm 8. `.env.example` lists the variable names; the relay does not rea
 | `TRANSLATE_FALLBACK_MAX_CHARS` | `2000` (defaults file) | fallback model's input limit; required |
 | `TTS_MODEL` | see defaults file | Sarvam text-to-speech model; empty or unset switches the voice feature off (the relay still starts) |
 | `TTS_SPEAKER` | see defaults file | the default voice persona (letters, digits, `_ : . -`, max 64), specific to the model; required when `TTS_MODEL` is set |
-| `TTS_SPEAKERS` | see defaults file | personas a client may choose: comma-separated `id=Label` pairs (`id` alone uses the id as label; labels: letters, digits, spaces, `(` `)` `-`, max 40; at most 30 entries). `TTS_SPEAKER` is put in front if missing. An invalid entry fails start-up |
+| `TTS_SPEAKERS` | see defaults file | personas a client may choose: comma-separated `id=Label` pairs (`id` alone uses the id as label; labels: letters, digits, spaces, `(` `)` `-`, max 40; at most 30 entries). `TTS_SPEAKER` is put in front if missing. An invalid entry fails start-up. Set it together with `TTS_MODEL` and `TTS_SPEAKER` (see below) |
 | `TTS_LANGS` | 11 codes, see file (defaults file) | comma-separated language codes speech can be made in; required when `TTS_MODEL` is set |
 | `TTS_MAX_CHARS` | `2500` (defaults file) | per-request input limit, longer text is cut at the last whitespace before it; required when `TTS_MODEL` is set |
 | `TTS_URL` | `https://api.sarvam.ai/text-to-speech` | overridable for tests |
@@ -135,9 +135,16 @@ first. Text without a cut is still cut after 240 characters, at the last `, ` (w
 characters) or at a word boundary. Finally, when at least 8 words of the current utterance have been waiting longer
 than `SEGMENT_MAX_WAIT_MS` since the first of them was heard, they are cut at a word boundary leaving the newest 2
 words (the service still revises those); this is checked on every partial and on the relay's 5 s limit tick. Text
-the service revises after a cut is followed by words (letters and digits only, so a revised dash or quote does not
-matter); when the last emitted word itself is revised, the words before it are used and the revision, if it starts
-with the same letter, is skipped (a different word may be new speech and is kept). With
+the service revises after a cut is followed by words (letters with their combining marks, and digits, so a revised
+dash or quote does not matter and no cut falls inside an Indic word); when the last emitted word itself is revised,
+the words before it are used and the revision, if it starts with the same letter, is skipped (a different word may be
+new speech and is kept); when the word before it is revised, the last emitted word alone is used, if it is found at
+about its old word position. Words are compared ignoring case and punctuation. Nothing is said twice: a partial
+shorter than what was already emitted does not move the emitted point back, a partial that arrives after its
+utterance's final is ignored, a carried fragment loses its last 1 to 3 words when the next text starts with the same
+words (`But` + `But something` is `But something`), and after a piece that ends in a word (no punctuation: a wait-limit
+or word cut, a long final, a carry) a next piece of the same utterance, or starting with a carry, that starts with
+that word drops it. A repeat inside one piece (`very very good`) or after punctuation (`very, very`) is kept. With
 `SEGMENT_CLAUSE_MIN_CHARS=0` and `SEGMENT_MAX_WAIT_MS=0` the cut rules are round 2's.
 
 Error codes: `bad_target`, `bad_speaker`, `bad_source`, `auth_timeout`, `bad_auth`, `auth_unavailable`, `quota`, `budget_daily`, `budget_total`,
@@ -151,6 +158,11 @@ completeness: at most 2 speech requests run per session, and when more than 3 se
 one is dropped and reported as `skipped`. A failed request (one retry after 300 ms on 429 or 5xx, 20 s timeout) is
 reported as `tts_failed`. Sentences still waiting when the session ends are abandoned, and requests in flight are
 aborted. No `audio`, `audio_*` message or binary frame is ever sent when `ready.voice` is `false`.
+
+Set `TTS_MODEL`, `TTS_SPEAKER` and `TTS_SPEAKERS` together. A voice persona belongs to one model, and Sarvam refuses a
+persona of another model. The relay does not check this: if only `TTS_MODEL` and `TTS_SPEAKER` are overridden, the
+default `TTS_SPEAKERS` list from the defaults file stays, and choosing one of its personas fails upstream (`tts_failed`)
+with no other sign.
 
 Streamed speech (`TTS_STREAMING=1`, the default): each sentence is sent to Sarvam's HTTP stream endpoint asking for
 `linear16` at `TTS_STREAM_SAMPLE_RATE` (a leading WAV header, if one comes, is removed), and the audio is forwarded to
