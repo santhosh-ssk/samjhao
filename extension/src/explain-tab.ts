@@ -5,6 +5,7 @@ import { Board } from './board.js';
 import { ExplainCall, type CallStatus } from './explain-call.js';
 import { NO_CONTEXT_TEXT, buildContext, CONTEXT_AFTER_SEC, CONTEXT_BEFORE_SEC } from './explain-context.js';
 import { endedText } from './explain-messages.js';
+import { CancelToken, undoStart } from './explain-start.js';
 import type { HistoryReader } from './history-read.js';
 import { LOCAL_CODES, type ToBackground, type VideoControlReply } from './messages.js';
 import { remainingText } from './panel-view.js';
@@ -57,6 +58,8 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
 
   let call: ExplainCall | null = null;
   let starting = false;
+  /** The start in progress, cancelled when the tab is left or the side view closes before the call exists. */
+  let pendingStart: CancelToken | null = null;
   let callTabId: number | null = null;
   let micTabOpened = false;
   let available = true;
@@ -99,11 +102,15 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
     if (call || starting) return;
     starting = true;
     endedLine = null;
+    const token = new CancelToken();
+    pendingStart = token;
     render();
     status.textContent = 'Starting…';
     try {
       const tabId = await deps.activeTabId();
+      if (token.cancelled) return;
       const settings = await loadSettings();
+      if (token.cancelled) return;
       if (tabId === null) {
         endedLine = NO_CONTEXT_TEXT;
         return;
@@ -114,10 +121,19 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
       }
       const mic = await getMic();
       if (mic === 'asked') {
-        endedLine = 'Allow the microphone in the tab that just opened, then press Start explain again.';
+        if (!token.cancelled) endedLine = 'Allow the microphone in the tab that just opened, then press Start explain again.';
         return;
       }
+      /** This start will not become a call: the microphone is released and the video goes on as it was. */
+      const undo = (reply: VideoControlReply | null): void => {
+        const u = undoStart({ mic: mic !== null, paused: reply });
+        if (u.stopMic) for (const tr of mic?.getTracks() ?? []) tr.stop();
+        if (u.playVideo) void send({ to: 'background', type: 'videoControl', tabId, action: 'play' });
+      };
+      // left while the microphone prompt was open: the video is not paused at all
+      if (token.cancelled) return undo(null);
       const reply = (await send({ to: 'background', type: 'videoControl', tabId, action: 'pause' })) as VideoControlReply | null;
+      if (token.cancelled) return undo(reply);
       const t = reply?.videoSec ?? null;
       let stored = null;
       if (reply && !reply.incognito && reply.key !== null) {
@@ -126,23 +142,17 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
           ? deps.reader.getSentences(key)
           : deps.reader.getSentences(key, Math.max(0, t - CONTEXT_BEFORE_SEC), t + CONTEXT_AFTER_SEC)
         ).catch(() => null);
+        if (token.cancelled) return undo(reply);
       }
       // the session's lines only when the service worker says they are this tab's current video's
       const context = buildContext(t, stored, reply?.sessionLines === true ? deps.transcript().entries : []);
       if (!context) {
-        for (const tr of mic?.getTracks() ?? []) tr.stop();
-        // the video goes on as it was
-        if (reply?.ok && !reply.wasPaused) void send({ to: 'background', type: 'videoControl', tabId, action: 'play' });
+        undo(reply);
         available = false;
         return;
       }
       callTabId = tabId;
       const speaker = defaultVoice ? '' : settings.voiceSpeaker;
-      /** The call could not be made: the microphone is released and the video goes on as it was. */
-      const undo = (): void => {
-        for (const tr of mic?.getTracks() ?? []) tr.stop();
-        if (reply?.ok && !reply.wasPaused) void send({ to: 'background', type: 'videoControl', tabId, action: 'play' });
-      };
       try {
         call = new ExplainCall({
           relayUrl: settings.relayUrl,
@@ -178,16 +188,21 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
         });
       } catch {
         call = null;
-        undo();
+        undo(reply);
         endedLine = endedText('internal');
       }
     } finally {
+      if (pendingStart === token) pendingStart = null;
+      // a cancelled start leaves the status at Ready
+      if (token.cancelled) endedLine = null;
       starting = false;
       render();
     }
   }
 
+  /** Ends the call, or cancels a start that is still waiting for the microphone or the service worker. */
   function endCall(): void {
+    pendingStart?.cancel();
     call?.end(null);
   }
 

@@ -6,6 +6,7 @@ import { ECHO_WINDOW_MS, EchoGuard, isUserSpeech, words } from '../src/echo.js';
 import { CONTEXT_MAX_SENTENCES, NO_CONTEXT_TEXT, buildContext, capLatest } from '../src/explain-context.js';
 import { askMessage, contextMessage, endedText, explainUrl, parseExplainEvent } from '../src/explain-messages.js';
 import { contextSource, type SourceInput } from '../src/explain-source.js';
+import { CancelToken, undoStart } from '../src/explain-start.js';
 import { acceptMessage } from '../src/guard.js';
 import type { SentenceRow } from '../src/history.js';
 import { parseContentVideoReply } from '../src/messages.js';
@@ -296,6 +297,64 @@ test('source: incognito session lines only for their own tab, and never a stored
 test('source: with nothing that qualifies the context is null (Start stays disabled with the usual line)', () => {
   const s = src({ tabId: 2, tabUrl: undefined });
   assert.equal(buildContext(75, null, s.sessionLines ? [entry(1, 'line of tab 1')] : []), null);
+});
+
+// ---- a start cancelled before the call exists (round 2, F3) ----
+
+test('start: a cancel token is set once and stays set', () => {
+  const t = new CancelToken();
+  assert.equal(t.cancelled, false);
+  t.cancel();
+  t.cancel();
+  assert.equal(t.cancelled, true);
+});
+
+test('start: what a cancelled (or context-less) start undoes, by how far it got', () => {
+  // left during the microphone prompt: the microphone is released, the video was never paused
+  assert.deepEqual(undoStart({ mic: true, paused: null }), { stopMic: true, playVideo: false });
+  // left while the service worker paused a playing video: it plays again
+  assert.deepEqual(undoStart({ mic: true, paused: { ok: true, wasPaused: false } }), { stopMic: true, playVideo: true });
+  // the video was already paused by the user: it stays paused
+  assert.deepEqual(undoStart({ mic: false, paused: { ok: true, wasPaused: true } }), { stopMic: false, playVideo: false });
+  // no video was found: nothing to play
+  assert.deepEqual(undoStart({ mic: false, paused: { ok: false, wasPaused: false } }), { stopMic: false, playVideo: false });
+});
+
+test('start: a start checks its token after every await and undoes what it did', async () => {
+  // the start path of explain-tab.ts, with its awaits as hand-resolved promises
+  const log: string[] = [];
+  async function startLike(token: CancelToken, mic: Promise<boolean>, pause: Promise<{ ok: boolean; wasPaused: boolean }>): Promise<string> {
+    const gotMic = await mic;
+    const undo = (paused: { ok: boolean; wasPaused: boolean } | null): string => {
+      const u = undoStart({ mic: gotMic, paused });
+      if (u.stopMic) log.push('stopMic');
+      if (u.playVideo) log.push('play');
+      return 'ready';
+    };
+    if (token.cancelled) return undo(null);
+    log.push('pause');
+    const reply = await pause;
+    if (token.cancelled) return undo(reply);
+    log.push('call');
+    return 'call';
+  }
+  let resolveMic!: (v: boolean) => void;
+  const t1 = new CancelToken();
+  const p1 = startLike(t1, new Promise((r) => (resolveMic = r)), Promise.resolve({ ok: true, wasPaused: false }));
+  t1.cancel(); // the tab is left while the prompt is open
+  resolveMic(true);
+  assert.equal(await p1, 'ready');
+  assert.deepEqual(log, ['stopMic'], 'never paused, no call');
+
+  log.length = 0;
+  let resolvePause!: (v: { ok: boolean; wasPaused: boolean }) => void;
+  const t2 = new CancelToken();
+  const p2 = startLike(t2, Promise.resolve(true), new Promise((r) => (resolvePause = r)));
+  await new Promise((r) => setImmediate(r));
+  t2.cancel(); // the side view closes while the service worker pauses
+  resolvePause({ ok: true, wasPaused: false });
+  assert.equal(await p2, 'ready');
+  assert.deepEqual(log, ['pause', 'stopMic', 'play'], 'paused, then played again; no call');
 });
 
 // ---- relay messages (D4) ----
