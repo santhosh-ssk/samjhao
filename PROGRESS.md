@@ -160,6 +160,23 @@ Added:
     after a YouTube in-page move: the latest non-empty title now wins). Also fixed: `videoTime` reports under 200 ms
     apart are dropped, frame base64 must be whole groups, detached thumbnails are no longer observed, "Clear this
     video" on a past video leaves the live list alone. Deferred items are listed in the review record.
+- Story history, round 2 (independent review fixes; extension only, no new permission or dependency):
+  - The video's link and title come from the tab, not the sender: after YouTube's in-page move from the home page to
+    a video, every video was merged into the home page's record.
+  - Sentences are kept per subtitle language: a re-watch in another language is stored beside the first, and a
+    translated sentence replaces a stored untranslated one (a failed translation is repaired). Coverage counts only
+    translated rows of the asked language.
+  - A record is created only by a video's first sentence, at most 5 new ones a minute per session; video times and
+    frames never create one (frames before the first sentence are held in memory, at most 10). A page changing its
+    link and picture every few seconds can no longer push out the stored videos.
+  - Nothing is stored from an incognito tab; YouTube advertisements (`ad-showing`) are not recorded (no frames, no
+    sentences, no ad length as duration); a frame within 2 s of a stored frame of the same video is not stored again.
+  - Sentence times come from the last minute of reported times: the video time at the cut (`translateMs` before the
+    final arrived), start at the playback rate; a seek or change of video after the cut no longer moves the sentence.
+  - A write that throws part-way aborts the whole transaction; with "Remember" off no link or title is kept in
+    `storage.session`; turning "Remember" off cancels a stored-transcript load in progress.
+  - Offline tests, one per decision, including both reproductions (tab link vs sender link; untranslated, Hindi,
+    Tamil). Not yet tried in a browser.
 
 Next:
 - Load the history build on the host: a YouTube video end to end (transcript times, frames, History, export, delete),

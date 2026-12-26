@@ -268,15 +268,30 @@ What is stored, per video (one record per normalised link: `youtube:<video id>` 
   language and text, subtitle language and translation (or none), and `part` (`sentence` or `clause`);
 - key frames (with "Keep key frames" on): JPEG at most 480 px wide (quality 0.6) with their video time.
 
-How: while a session is live, the content script reports the video's `currentTime`, `duration` and `paused` once a
-second and on seeked / play / pause. The service worker writes each sentence to IndexedDB as soon as its `final`
-arrives, stamped with the latest reported time; when the relay's `timing` for it arrives, its start becomes that time
-minus `heardMs` (a page with no usable video, or no report in the last 5 s, gives no time). Starting the same video
-again adds to its record; a sentence with the same source text within 2 s of a stored one is not stored again. Once
-a second while playing, the content script draws a 32×18 greyscale thumbnail and keeps a frame only when it differs
-from the last kept one by more than 12 (of 255) on average, never less than 4 s after the last one, at most 300 per
-video. A cross-origin video that cannot be read stops the frames for that page and sets `framesUnavailable`
-(protected video draws black: at most one black frame is kept); the transcript still works.
+How: while a session is live, the content script reports the video's `currentTime`, `duration`, `paused` and
+playback rate (when not 1) once a second and on seeked / play / pause / ratechange. The video's link and title are
+the tab's (they follow an in-page navigation such as YouTube's move from the home page to a video). The service
+worker keeps the reports of the last minute (in `storage.session`) and writes each sentence to IndexedDB as soon as
+its `final` arrives, stamped with the video and video time of the moment it was cut (`translateMs` before it
+arrived), so a seek or a change of video after the cut does not move it; when the relay's `timing` for it arrives,
+its start becomes that time minus `heardMs` at the playback rate (a page with no usable video, or no report in the 5 s
+before the cut, gives no time). A record is created only by a video's first sentence, and at most 5 new records a
+minute per session: a page that changes its link every few seconds cannot fill the history or push out stored
+videos. Starting the same video again adds to its record. A sentence is stored once per subtitle language: the same
+source text within 2 s of a stored row of the same language is not stored again, except that a translated one
+replaces a stored row that has no translation (a failed translation is repaired on a re-watch); rows of other
+languages are kept side by side. Once a second while playing, the content script draws a 32×18 greyscale thumbnail
+and keeps a frame only when it differs from the last kept one by more than 12 (of 255) on average, never less than
+4 s after the last one; the service worker does not store a frame within 2 s (video time) of a stored frame of the
+same video, at most 300 per video. Frames that come before a video's first sentence are held in memory (at most 10,
+the newest) and written with that sentence, else dropped. A cross-origin video that cannot be read stops the frames
+for that page and sets `framesUnavailable` (protected video draws black: at most one black frame is kept); the
+transcript still works.
+
+Not stored: anything from an **incognito** tab (even when the extension is allowed there; the Transcript tab shows
+only the session's list, as with "Remember" off), and **YouTube advertisements**: while the player shows an ad
+(class `ad-showing`), no frames are taken, and sentences spoken during it are not stored and its length is not taken
+as the video's. With "Remember" off, not even the page's link or title is kept in `storage.session`.
 
 Limits: at most 50 videos (adding a 51st deletes the one seen least recently, with its sentences and frames), 5,000
 sentences per video (the oldest dropped), 300 frames per video (then no new ones).
@@ -293,7 +308,8 @@ deleted); "Keep key frames" off stops new frames.
 
 For the later Explain feature, `history-read.ts` is the read interface: `getVideo(key)`, `listVideos()`,
 `getSentences(key, fromSec?, toSec?)`, `getFrames(key, fromSec?, toSec?)`, `nearestFrame(key, sec)` and
-`coverage(key, targetLang)` (the merged `[fromSec, toSec]` ranges with translated sentences in that language).
+`coverage(key, targetLang)` (the merged `[fromSec, toSec]` ranges with translated sentences in that language; rows of
+other languages and untranslated rows do not count).
 
 Translated voice: with "Translated voice" the extension adds `&voice=1` to the relay URL. When the relay answers
 `ready` with `voice: true`, the speech is played in the offscreen document and the original audio is turned down to at
