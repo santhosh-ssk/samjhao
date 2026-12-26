@@ -29,6 +29,8 @@ export interface RelayFinal {
   translated: { text: string; lang: string } | null;
   translateMs: number;
   error?: 'translate_failed';
+  /** How the piece was cut: at a sentence end or inside one. */
+  part?: 'sentence' | 'clause';
 }
 export interface RelayUsage {
   type: 'usage';
@@ -124,6 +126,7 @@ export function parseRelayEvent(data: string): RelayEvent | null {
         translated: m.translated === null ? null : { text: m.translated.text, lang: m.translated.lang },
         translateMs: isNum(m.translateMs) ? m.translateMs : 0,
         ...(m.error === 'translate_failed' ? { error: 'translate_failed' as const } : {}),
+        ...(m.part === 'sentence' || m.part === 'clause' ? { part: m.part } : {}),
       };
     }
     case 'audio': {
@@ -225,9 +228,16 @@ export type ToBackground =
   | { to: 'background'; type: 'start'; tabId: number }
   | { to: 'background'; type: 'stop' }
   | { to: 'background'; type: 'clearTranscript' }
+  /** Deletes one stored video (record, sentences, frames), or all of them. */
+  | { to: 'background'; type: 'deleteVideo'; key: string }
+  | { to: 'background'; type: 'deleteAllVideos' }
   // from the content script
   | { to: 'background'; type: 'getState' }
   | { to: 'background'; type: 'openSidePanel' }
+  /** While live on this tab: the page's video time (checked with `parseVideoTime`). */
+  | VideoTimeMessage
+  /** While live on this tab: a key frame (checked with `parseFrame`). */
+  | FrameMessage
   // from the offscreen document, always with the id of the session they belong to
   | {
       to: 'background';
@@ -239,6 +249,27 @@ export type ToBackground =
   | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: ForwardedRelayEvent }
   | { to: 'background'; type: 'offscreenTiming'; sessionId: string; timing: SentenceTiming }
   | { to: 'background'; type: 'offscreenVoiceStats'; sessionId: string; stats: VoiceStats };
+
+export interface VideoTimeMessage {
+  to: 'background';
+  type: 'videoTime';
+  currentTime: number;
+  /** Null while not known (or a live stream). */
+  duration: number | null;
+  paused: boolean;
+  /** The page's video cannot be read (protected or cross-origin): no frames will come from this page. */
+  framesUnavailable?: boolean;
+}
+
+export interface FrameMessage {
+  to: 'background';
+  type: 'frame';
+  videoSec: number;
+  width: number;
+  height: number;
+  /** `data:image/jpeg;base64,...`, at most `MAX_FRAME_CHARS`. */
+  dataUrl: string;
+}
 
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {

@@ -20,6 +20,15 @@ test('ready carries the voice flag, false unless it is exactly true', () => {
   assert.equal(old?.type === 'ready' && old.voice, false);
 });
 
+test('final keeps part when it is sentence or clause, and drops anything else', () => {
+  const f = (part: string): unknown =>
+    parseRelayEvent(`{"type":"final","id":1,${part}"source":{"text":"a","lang":"en-IN"},"translated":null,"translateMs":0}`);
+  assert.equal((f('"part":"clause",') as { part?: string }).part, 'clause');
+  assert.equal((f('"part":"sentence",') as { part?: string }).part, 'sentence');
+  assert.equal('part' in (f('"part":"<b>",') as object), false);
+  assert.equal('part' in (f('') as object), false);
+});
+
 test('audio messages: data with a known mime, or an error reason', () => {
   assert.deepEqual(parseRelayEvent('{"type":"audio","id":3,"mime":"audio/mpeg","data":"QUJD"}'), {
     type: 'audio',

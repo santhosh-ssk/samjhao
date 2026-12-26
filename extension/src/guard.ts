@@ -17,10 +17,11 @@ export interface SenderInfo {
 export type SenderKind = 'content' | 'offscreen' | 'page' | null;
 
 const ALLOWED: Record<Exclude<SenderKind, null>, readonly string[]> = {
-  // a web page can make its content script send these, so neither may start, stop or change anything
-  content: ['getState', 'openSidePanel'],
+  // a web page can make its content script send these, so none may start, stop or change anything; `videoTime` and
+  // `frame` are also checked with `mayRecord` and `parseVideoTime` / `parseFrame`
+  content: ['getState', 'openSidePanel', 'videoTime', 'frame'],
   offscreen: ['offscreenStatus', 'offscreenRelay', 'offscreenTiming', 'offscreenVoiceStats'],
-  page: ['start', 'stop', 'clearTranscript'],
+  page: ['start', 'stop', 'clearTranscript', 'deleteVideo', 'deleteAllVideos'],
 };
 
 function extensionPath(url: string | undefined, extensionId: string): string | null {
@@ -54,4 +55,63 @@ export function acceptMessage(type: string, sender: SenderInfo, extensionId: str
 /** True when an offscreen message's session id is the current session's: late events of an older one are dropped. */
 export function isCurrentSession(id: unknown, current: string | null): boolean {
   return typeof id === 'string' && id !== '' && current !== null && id === current;
+}
+
+// ---- what a content script may report for the history (a web page can shape it, so all of it is checked) ----
+
+/** Longest frame data URL accepted (characters); a larger one is dropped. */
+export const MAX_FRAME_CHARS = 200 * 1024;
+/** Frames are drawn at most 480 wide; a 9:16 picture is then 853 high. */
+export const MAX_FRAME_W = 480;
+export const MAX_FRAME_H = 960;
+/** Longest video time accepted (seconds; about 11 days). */
+export const MAX_VIDEO_SEC = 1_000_000;
+
+const JPEG_PREFIX = 'data:image/jpeg;base64,';
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const isSec = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_VIDEO_SEC;
+const isSize = (v: unknown, max: number): v is number => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= max;
+
+/**
+ * `videoTime` and `frame` are handled only from the tab of a live session: the sender's tab id must be the session's.
+ * (The sender itself must already be a top-frame content script of an active page: `acceptMessage`.)
+ */
+export function mayRecord(senderTabId: unknown, session: { state: string; tabId: number | null }): boolean {
+  return session.state === 'live' && session.tabId !== null && senderTabId === session.tabId;
+}
+
+export interface VideoTime {
+  currentTime: number;
+  duration: number | null;
+  paused: boolean;
+  framesUnavailable: boolean;
+}
+
+/** A `videoTime` message from a content script, or null when anything is missing, mistyped or out of range. */
+export function parseVideoTime(m: unknown): VideoTime | null {
+  if (!isObj(m) || m.type !== 'videoTime' || !isSec(m.currentTime) || typeof m.paused !== 'boolean') return null;
+  if (m.duration !== null && !(isSec(m.duration) && m.duration > 0)) return null;
+  if (m.framesUnavailable !== undefined && typeof m.framesUnavailable !== 'boolean') return null;
+  return { currentTime: m.currentTime, duration: m.duration, paused: m.paused, framesUnavailable: m.framesUnavailable === true };
+}
+
+export interface FrameReport {
+  videoSec: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+/** A `frame` message: a JPEG data URL of at most 200 KB and at most 480×960; anything else gives null. */
+export function parseFrame(m: unknown): FrameReport | null {
+  if (!isObj(m) || m.type !== 'frame' || !isSec(m.videoSec)) return null;
+  if (!isSize(m.width, MAX_FRAME_W) || !isSize(m.height, MAX_FRAME_H)) return null;
+  const d = m.dataUrl;
+  if (typeof d !== 'string' || d.length > MAX_FRAME_CHARS || !d.startsWith(JPEG_PREFIX)) return null;
+  // the bytes must start like a JPEG (FF D8 FF is `/9j/` in base64)
+  const body = d.slice(JPEG_PREFIX.length);
+  if (!body.startsWith('/9j/') || !BASE64.test(body)) return null;
+  return { videoSec: m.videoSec, width: m.width, height: m.height, dataUrl: d };
 }

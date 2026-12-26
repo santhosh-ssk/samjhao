@@ -21,6 +21,8 @@ test('defaults', () => {
     showSubtitles: true,
     audioMode: 'original',
     voiceSpeaker: '',
+    remember: true,
+    keepFrames: true,
   });
   assert.deepEqual(mergeSettings(null), DEFAULT_SETTINGS);
   assert.deepEqual(mergeSettings('nonsense'), DEFAULT_SETTINGS);
@@ -48,8 +50,17 @@ test('valid stored values override the defaults', () => {
       showSubtitles: false,
       audioMode: 'translated',
       voiceSpeaker: '',
+      remember: true,
+      keepFrames: true,
     },
   );
+});
+
+test('remember and keepFrames: on by default, booleans only', () => {
+  assert.equal(mergeSettings({ remember: false }).remember, false);
+  assert.equal(mergeSettings({ keepFrames: false }).keepFrames, false);
+  assert.equal(mergeSettings({ remember: 'no' }).remember, true);
+  assert.equal(mergeSettings({ keepFrames: 0 }).keepFrames, true);
 });
 
 test('showSubtitles and audioMode: defaults and fallbacks', () => {
