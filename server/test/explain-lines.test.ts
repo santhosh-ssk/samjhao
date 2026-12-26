@@ -54,7 +54,16 @@ test('lines: an array of step objects is those steps in order; lone brackets, br
     { say: 'one', draws: [] },
     { say: 'two', draws: [{ t: 'clear' }] },
   ]);
-  for (const lone of ['{', '}', '[', ']', ',', '},', '],']) assert.deepEqual(parseLine(lone), [], lone);
+  for (const lone of ['{', '}', '[', ']', ',', '},', '],', ']}', '}]', '}],', ']},', '}}', '] }']) {
+    assert.deepEqual(parseLine(lone), [], lone);
+  }
+  // steps wrapped in an object: the opening is joined, each step line ends it, the closing line is not spoken
+  const w = new StepParser();
+  assert.deepEqual(w.push('{"steps":[\n{"say":"one"},\n{"say":"two"}\n]}\n'), [
+    { say: 'one', draws: [] },
+    { say: 'two', draws: [] },
+  ]);
+  assert.deepEqual(w.end(), []);
   // one object per line inside an array: the brackets and trailing commas are dropped, the steps kept
   const p = new StepParser();
   const out = p.push('[\n{"say":"one"},\n,\n{"say":"two"}\n]\n');

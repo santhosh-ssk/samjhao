@@ -267,7 +267,8 @@ What the model writes (`server/src/explain-prompt.ts` teaches it with two short 
 `{"say":"...","draw":[...]}`. Each line is parsed as soon as its newline arrives (a line may be split across chunks),
 so the first step is spoken while the rest is still being written. Text that looks like JSON (it starts with `{`, `[`
 or a `"key":`, or contains `"say"` or `"draw"`) is never spoken as it is: a line that parses to an array of step
-objects is those steps in order; a lone `{`, `}`, `[`, `]` or `,` is skipped (one trailing comma is ignored); a line
+objects is those steps in order; a line of only brackets, braces and commas (such as `[`, `},` or `]}`) is skipped
+(one trailing comma after a step is ignored); a line
 that does not parse alone while its braces are open is joined with the following lines (up to 2,000 characters) and
 the joined text parsed, so pretty-printed objects work; JSON-looking text that never parses gives only its `say` when
 that string is complete (a closed JSON string after `"say":`), without drawings, else nothing. Only text that does not

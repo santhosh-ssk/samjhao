@@ -17,8 +17,8 @@ export interface Step {
 }
 
 const FENCE = /^```[a-zA-Z]*$/;
-/** A line of only a bracket, a brace or a comma (what is left around one-object-per-line steps in an array). */
-const LONE = /^(?:[[\]{}],?|,)$/;
+/** A line of only brackets, braces and commas (what is left around one-object-per-line steps in an array). */
+const LONE = /^[\s[\]{},]+$/;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
