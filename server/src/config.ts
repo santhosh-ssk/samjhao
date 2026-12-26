@@ -55,6 +55,20 @@ export interface Config {
   readonly segmentClauseMinChars: number;
   /** Un-emitted words pending longer than this are cut; 0 switches the wait limit off. */
   readonly segmentMaxWaitMs: number;
+  /** Chat model of the Explain call; empty means the feature is off. */
+  readonly explainModel: string;
+  readonly explainChatUrl: string;
+  /** Sent as `reasoning_effort` only when not empty. */
+  readonly explainReasoningEffort: string;
+  /** `max_tokens` per answer. */
+  readonly explainMaxTokens: number;
+  readonly explainTemperature: number;
+  readonly explainMaxMinutes: number;
+  readonly explainMaxTurns: number;
+  /** Most transcript characters a call's `context` may hold (the latest are kept). */
+  readonly explainContextChars: number;
+  readonly explainInrPer1MIn: number;
+  readonly explainInrPer1MOut: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -208,6 +222,51 @@ function intOrOff(env: Env, name: string, def: number, min: number, max: number)
   return n;
 }
 
+/** A positive integer with a default when unset or empty. */
+function intDef(env: Env, name: string, def: number): number {
+  const raw = (env[name] ?? '').trim();
+  if (raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid number for ${name}: expected a positive integer`);
+  return n;
+}
+
+/** Reads the Explain call's settings; the model name comes only from the environment. */
+function loadExplain(
+  env: Env,
+): Pick<
+  Config,
+  | 'explainModel'
+  | 'explainChatUrl'
+  | 'explainReasoningEffort'
+  | 'explainMaxTokens'
+  | 'explainTemperature'
+  | 'explainMaxMinutes'
+  | 'explainMaxTurns'
+  | 'explainContextChars'
+  | 'explainInrPer1MIn'
+  | 'explainInrPer1MOut'
+> {
+  const temperature = num(env, 'EXPLAIN_TEMPERATURE', 0.4);
+  if (temperature > 2) throw new Error('Invalid number for EXPLAIN_TEMPERATURE: expected 0-2');
+  const effort = (env['EXPLAIN_REASONING_EFFORT'] ?? '').trim();
+  if (effort !== '' && !/^[a-z]{1,20}$/.test(effort)) {
+    throw new Error('Invalid value for EXPLAIN_REASONING_EFFORT: expected a lower-case word');
+  }
+  return {
+    explainModel: (env['EXPLAIN_MODEL'] ?? '').trim(),
+    explainChatUrl: str(env, 'EXPLAIN_CHAT_URL', 'https://api.sarvam.ai/v2/chat/completions'),
+    explainReasoningEffort: effort,
+    explainMaxTokens: intDef(env, 'EXPLAIN_MAX_TOKENS', 600),
+    explainTemperature: temperature,
+    explainMaxMinutes: num(env, 'EXPLAIN_MAX_MINUTES', 10),
+    explainMaxTurns: intDef(env, 'EXPLAIN_MAX_TURNS', 30),
+    explainContextChars: intDef(env, 'EXPLAIN_CONTEXT_CHARS', 6000),
+    explainInrPer1MIn: num(env, 'EXPLAIN_INR_PER_1M_IN', 10),
+    explainInrPer1MOut: num(env, 'EXPLAIN_INR_PER_1M_OUT', 25),
+  };
+}
+
 /** Reads all configuration from the given environment. Throws a clear message on bad input. */
 export function loadConfig(env: Env = process.env): Config {
   const key = env['SARVAM_API_KEY'];
@@ -241,5 +300,6 @@ export function loadConfig(env: Env = process.env): Config {
     sttInrPerMin: num(env, 'STT_INR_PER_MIN', 0.49),
     translateInrPer1k: num(env, 'TRANSLATE_INR_PER_1K', 2.0),
     ...loadTts(env),
+    ...loadExplain(env),
   });
 }

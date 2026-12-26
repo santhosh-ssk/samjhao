@@ -4,6 +4,9 @@ export interface UsageRecord {
   sttSeconds: number;
   translateChars: number;
   ttsChars: number;
+  /** Chat model tokens of the Explain call (estimated when sent, topped up from the reported usage). */
+  llmInTokens: number;
+  llmOutTokens: number;
   inr: number;
 }
 
@@ -14,12 +17,14 @@ export interface UsageStore {
   add(userId: string, isoDate: string, delta: UsageRecord): Promise<void>;
 }
 
-const empty = (): UsageRecord => ({ sttSeconds: 0, translateChars: 0, ttsChars: 0, inr: 0 });
+const empty = (): UsageRecord => ({ sttSeconds: 0, translateChars: 0, ttsChars: 0, llmInTokens: 0, llmOutTokens: 0, inr: 0 });
 
 function accumulate(into: UsageRecord, delta: UsageRecord): void {
   into.sttSeconds += delta.sttSeconds;
   into.translateChars += delta.translateChars;
   into.ttsChars += delta.ttsChars;
+  into.llmInTokens += delta.llmInTokens;
+  into.llmOutTokens += delta.llmOutTokens;
   into.inr += delta.inr;
 }
 
@@ -57,13 +62,72 @@ export function costInr(
   sttSeconds: number,
   translateChars: number,
   ttsChars: number,
-  config: Pick<Config, 'sttInrPerMin' | 'translateInrPer1k' | 'ttsInrPer1k'>,
+  config: Pick<Config, 'sttInrPerMin' | 'translateInrPer1k' | 'ttsInrPer1k' | 'explainInrPer1MIn' | 'explainInrPer1MOut'>,
+  llmInTokens = 0,
+  llmOutTokens = 0,
 ): number {
   return (
     (sttSeconds / 60) * config.sttInrPerMin +
     (translateChars / 1000) * config.translateInrPer1k +
-    (ttsChars / 1000) * config.ttsInrPer1k
+    (ttsChars / 1000) * config.ttsInrPer1k +
+    (llmInTokens / 1_000_000) * config.explainInrPer1MIn +
+    (llmOutTokens / 1_000_000) * config.explainInrPer1MOut
   );
+}
+
+/** A connection's running totals, as `UsageWriter` reads them at each write. */
+export type UsageTotals = Omit<UsageRecord, 'inr'>;
+
+/**
+ * Writes a connection's usage as deltas since its last write, one write at a time so every delta is added once.
+ * Shared by `/live` and `/explain`.
+ */
+export class UsageWriter {
+  private written: UsageTotals = { sttSeconds: 0, translateChars: 0, ttsChars: 0, llmInTokens: 0, llmOutTokens: 0 };
+  private chain: Promise<void> = Promise.resolve();
+  /** Rupees of everything written (or being written) by this connection. */
+  inr = 0;
+
+  constructor(
+    private readonly store: UsageStore,
+    private readonly config: Config,
+    private readonly now: () => Date,
+  ) {}
+
+  /**
+   * Adds `totals - written` for `userId`; `after` runs once the add succeeded, `onError` when it failed. Returns the
+   * write chain (it never rejects).
+   */
+  write(userId: string, totals: UsageTotals, after?: () => Promise<void>, onError?: () => void): Promise<void> {
+    const delta: UsageRecord = {
+      sttSeconds: totals.sttSeconds - this.written.sttSeconds,
+      translateChars: totals.translateChars - this.written.translateChars,
+      ttsChars: totals.ttsChars - this.written.ttsChars,
+      llmInTokens: totals.llmInTokens - this.written.llmInTokens,
+      llmOutTokens: totals.llmOutTokens - this.written.llmOutTokens,
+      inr: 0,
+    };
+    delta.inr = costInr(
+      delta.sttSeconds,
+      delta.translateChars,
+      delta.ttsChars,
+      this.config,
+      delta.llmInTokens,
+      delta.llmOutTokens,
+    );
+    this.written = { ...totals };
+    this.inr += delta.inr;
+    const day = isoDay(this.now());
+    this.chain = this.chain.then(async () => {
+      try {
+        await this.store.add(userId, day, delta);
+        await after?.();
+      } catch {
+        onError?.();
+      }
+    });
+    return this.chain;
+  }
 }
 
 export type RefusalCode = 'quota' | 'budget_daily' | 'budget_total' | 'busy';
