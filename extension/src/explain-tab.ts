@@ -33,6 +33,7 @@ const MIC_CONSTRAINTS: MediaStreamConstraints = {
 const STATUS: Record<CallStatus, string> = {
   connecting: 'Connecting…',
   ready: 'Ready: type a question below.',
+  muted: 'Ready (microphone muted)',
   listening: 'Listening',
   thinking: 'Thinking',
   speaking: 'Speaking',
@@ -136,39 +137,49 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
       }
       callTabId = tabId;
       const speaker = defaultVoice ? '' : settings.voiceSpeaker;
-      call = new ExplainCall({
-        relayUrl: settings.relayUrl,
-        devUser: settings.devUser,
-        lang: settings.targetLang,
-        speaker,
-        context,
-        mic,
-        board,
-        interruptBySpeaking: () => barge.checked,
-        ui: {
-          status: (s) => render(s),
-          remaining: (sec) => {
-            remaining.textContent = remainingText(sec);
-            remaining.hidden = false;
+      /** The call could not be made: the microphone is released and the video goes on as it was. */
+      const undo = (): void => {
+        for (const tr of mic?.getTracks() ?? []) tr.stop();
+        if (reply?.ok && !reply.wasPaused) void send({ to: 'background', type: 'videoControl', tabId, action: 'play' });
+      };
+      try {
+        call = new ExplainCall({
+          relayUrl: settings.relayUrl,
+          devUser: settings.devUser,
+          lang: settings.targetLang,
+          speaker,
+          context,
+          mic,
+          board,
+          interruptBySpeaking: () => barge.checked,
+          ui: {
+            status: (s) => render(s),
+            remaining: (sec) => {
+              remaining.textContent = remainingText(sec);
+              remaining.hidden = false;
+            },
+            answerFailed: () => {
+              caption.textContent = "Couldn't finish that answer. Ask again.";
+            },
+            ended: (code) => {
+              call = null;
+              muteBtn.setAttribute('aria-pressed', 'false');
+              muteBtn.textContent = 'Mute microphone';
+              // the saved voice is not offered any more: once more with the relay's default
+              if (code === 'bad_speaker' && speaker !== '') {
+                void start(true);
+                return;
+              }
+              endedLine = endedText(code);
+              render();
+            },
           },
-          answerFailed: () => {
-            caption.textContent = "Couldn't finish that answer. Ask again.";
-          },
-          ended: (code) => {
-            call = null;
-            muteBtn.setAttribute('aria-pressed', 'false');
-            muteBtn.textContent = 'Mute microphone';
-            // the saved voice is not offered any more: once more with the relay's default
-            if (code === 'bad_speaker' && speaker !== '') {
-              void start(true);
-              return;
-            }
-            endedLine = endedText(code);
-            render();
-          },
-        },
-      });
-      render();
+        });
+      } catch {
+        call = null;
+        undo();
+        endedLine = endedText('internal');
+      }
     } finally {
       starting = false;
       render();

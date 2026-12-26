@@ -24,7 +24,7 @@ const READY_TIMEOUT_MS = 10_000;
 const SEND_WHILE_BUFFERED_BELOW = 12_800;
 const MAX_QUEUED_FRAMES = 14;
 
-export type CallStatus = 'connecting' | 'ready' | 'listening' | 'thinking' | 'speaking';
+export type CallStatus = 'connecting' | 'ready' | 'muted' | 'listening' | 'thinking' | 'speaking';
 
 export interface CallUi {
   status(s: CallStatus): void;
@@ -50,10 +50,17 @@ export interface CallOptions {
 }
 
 interface StepAudio {
+  /** Audio-clock time of its first scheduled chunk, and the end of its last one. */
   startAt: number | null;
   lastEnd: number;
+  /** Sources playing or scheduled and not yet ended. */
   active: number;
+  /** `audio_end` came. */
   ended: boolean;
+  /** Chunks received, and chunks handed to the audio clock (later steps' chunks are held until their turn). */
+  chunks: number;
+  scheduled: number;
+  lengthSent: boolean;
 }
 
 export class ExplainCall {
@@ -79,6 +86,12 @@ export class ExplainCall {
   /** An answer was asked for and its `turn_end` has not come. */
   private awaiting = false;
   private turn = -1;
+  /**
+   * The relay numbers turns 1, 2, … by the `begin` / `ask` messages it receives (one answered or not), so the turn
+   * wanted is the count of those sent; -1 after a stop.
+   */
+  private requested = 0;
+  private wanted = -1;
 
   constructor(private readonly o: CallOptions) {
     this.ctx = new AudioContext();
@@ -134,6 +147,7 @@ export class ExplainCall {
     if (this.over) return;
     this.stopLocal();
     this.awaiting = false;
+    this.wanted = -1;
     this.sendText(stopMessage());
     this.refresh();
   }
@@ -145,6 +159,7 @@ export class ExplainCall {
     this.stopLocal();
     this.awaiting = true;
     this.sendText(msg);
+    this.wanted = ++this.requested;
     this.refresh();
   }
 
@@ -214,12 +229,15 @@ export class ExplainCall {
         this.o.ui.remaining(e.remainingSeconds);
         this.sendText(contextMessage(this.o.context.videoSec, this.o.context.sentences));
         this.sendText(beginMessage());
+        this.wanted = ++this.requested;
         this.awaiting = true;
         break;
       case 'heard':
         this.onHeard(e.text, e.final);
         break;
       case 'turn_start':
+        // only the answer to the latest begin / ask (a stopped or replaced one may still be starting)
+        if (e.turn !== this.wanted) return;
         this.turn = e.turn;
         break;
       case 'step':
@@ -230,21 +248,21 @@ export class ExplainCall {
         break;
       case 'audio_start':
         if (!this.voice || !this.live.has(e.id)) return;
-        this.audio.set(e.id, { startAt: null, lastEnd: 0, active: 0, ended: false });
+        this.audio.set(e.id, { startAt: null, lastEnd: 0, active: 0, ended: false, chunks: 0, scheduled: 0, lengthSent: false });
         this.scheduler.start(e.id, e.sampleRate);
         this.tickTimer ??= setInterval(() => this.tick(), TICK_MS);
         break;
       case 'audio_end': {
         this.scheduler.end(e.id);
         const a = this.audio.get(e.id);
-        if (!a || a.startAt === null) {
-          // no audio was played for this step: it is shown on its own clock
+        if (!a || a.chunks === 0) {
+          // no audio came for this step: it is shown on its own clock
           this.o.board.audioEnd(e.id);
           this.audio.delete(e.id);
         } else {
+          // its audio may still be held behind an earlier step: it finishes once every chunk has played
           a.ended = true;
-          this.o.board.audioLength(e.id, (a.lastEnd - a.startAt) * 1000);
-          if (a.active === 0) this.finishStep(e.id);
+          this.afterAudio(e.id, a);
         }
         break;
       }
@@ -252,6 +270,7 @@ export class ExplainCall {
         if (e.turn !== this.turn) return;
         this.awaiting = false;
         if (e.reason === 'error') this.o.ui.answerFailed();
+        if (e.reason === 'interrupted') this.stopLocal();
         break;
       case 'usage':
         this.o.ui.remaining(e.remainingSeconds);
@@ -280,7 +299,9 @@ export class ExplainCall {
   private onFrame(data: ArrayBuffer): void {
     if (!this.voice) return;
     const f = parseAudioFrame(data);
-    if (!f || !this.audio.has(f.id)) return;
+    const a = f ? this.audio.get(f.id) : undefined;
+    if (!f || !a || a.ended) return;
+    a.chunks++;
     this.scheduler.chunk(f.id, int16ToFloat32(f.pcm));
   }
 
@@ -295,16 +316,31 @@ export class ExplainCall {
     a.startAt ??= op.at;
     a.lastEnd = op.at + buffer.duration;
     a.active++;
+    a.scheduled++;
     src.onended = () => {
       this.sources.delete(src);
       src.disconnect();
       a.active--;
-      if (a.ended && a.active === 0) this.finishStep(op.id);
+      this.afterAudio(op.id, a);
       this.scheduler.tick();
       this.refresh();
     };
     this.sources.add(src);
     src.start(op.at);
+    this.afterAudio(op.id, a);
+  }
+
+  /**
+   * Once `audio_end` came and every chunk is scheduled, the step's real length is known (the board's reveal follows
+   * it); once they have all played too, the step is finished.
+   */
+  private afterAudio(id: number, a: StepAudio): void {
+    if (!a.ended || a.startAt === null || a.scheduled < a.chunks) return;
+    if (!a.lengthSent) {
+      a.lengthSent = true;
+      this.o.board.audioLength(id, (a.lastEnd - a.startAt) * 1000);
+    }
+    if (a.active === 0 && this.audio.get(id) === a) this.finishStep(id);
   }
 
   private finishStep(id: number): void {
@@ -353,6 +389,6 @@ export class ExplainCall {
     if (!this.ready) return this.o.ui.status('connecting');
     if (this.speaking()) return this.o.ui.status('speaking');
     if (this.awaiting) return this.o.ui.status('thinking');
-    this.o.ui.status(this.hasMic && !this.muted ? 'listening' : 'ready');
+    this.o.ui.status(!this.hasMic ? 'ready' : this.muted ? 'muted' : 'listening');
   }
 }
