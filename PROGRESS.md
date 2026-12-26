@@ -177,8 +177,40 @@ Added:
     `storage.session`; turning "Remember" off cancels a stored-transcript load in progress.
   - Offline tests, one per decision, including both reproductions (tab link vs sender link; untranslated, Hindi,
     Tamil). Not yet tried in a browser.
+- Story explain (relay and extension; no new dependency or manifest permission; `/live` unchanged):
+  - Relay `WS /explain?lang=&speaker=` (`server/src/explain.ts`): a voice call that explains the paused video. Mic
+    audio → Sarvam speech-to-text (forwarded to the client as `heard`; the client decides `ask` or `stop`), questions →
+    Sarvam chat model (streamed server-sent events, `chat.ts`), each answer line → a `step` with checked drawing
+    commands, spoken with the streamed speech call (2 at a time). Interrupt aborts the chat and every speech request
+    of the turn at once; nothing of it is sent afterwards.
+  - Configuration from the environment only (`EXPLAIN_*`; empty `EXPLAIN_MODEL` switches it off with
+    `explain_unavailable`); the model name lives in `server/defaults.conf`.
+  - Shared with `/live`: sign-in parsing (`auth.ts`), slot and budget checks (`Limits`), usage writing
+    (`UsageWriter`). `UsageRecord` gains `llmInTokens` / `llmOutTokens`; chat input is metered at send as characters ÷
+    3, output as it arrives, topped up (never down) from the usage chunk. Limits before each turn, at
+    `EXPLAIN_MAX_MINUTES` and `EXPLAIN_MAX_TURNS`; one concurrency slot per call; logs counts and timings only, with the
+    first-step delay p50/p95.
+  - The model writes one JSON object per line (`explain-prompt.ts` teaches it); lines are parsed as they complete, at
+    most 12 steps, 220 characters each. One drawing rule (`draw.ts`) on the relay and again in the extension (the two
+    files are the same; a test compares them).
+  - Extension: the Explain tab (status, chalk board, caption, Start/End, Stop, Mute microphone, Clear board, Back to
+    video, "Interrupt by speaking"); the call runs in the side view with its own WebSocket, the microphone through the
+    existing worklet and resampler, and the agent's voice through the existing stream scheduler. Echo rule: a `heard`
+    counts as the user only with 2 words not spoken by the agent in the last 8 s. `mic.html` asks for the microphone
+    when the side view cannot; without one, questions are typed. Start pauses the video (`videoControl` through the
+    service worker to the content script) and sends the stored transcript from 120 s before to 5 s after the pause
+    (else the session's lines); never the link or title. Board: SVG built with `createElementNS` / `setAttribute` /
+    `textContent` only, steps revealed with their audio, 150 elements at most, reduced motion respected.
+  - Offline tests: relay against fake speech-to-text, chat and speech servers with a hand-moved clock (parser,
+    validator, step and audio order, interrupt, token metering and rupees by hand, every refusal, feature off,
+    `bad_lang`, `bad_speaker`, bad and oversize messages, voice off, first-byte and total timeouts, clean logs);
+    extension pure logic (validator, board plan, echo rule, context builder, message parser, `videoControl` guard).
+    Not yet tried against Sarvam or in a browser.
 
 Next:
+- Load the Explain build on the host: microphone prompt in the side view and `mic.html`, pause and play on YouTube, the
+  board's timing with real speech, interrupting by voice with speakers (echo), and a live chat call (grade the JSON
+  line format and the drawings in Hindi and Tamil before a demo).
 - Load the history build on the host: a YouTube video end to end (transcript times, frames, History, export, delete),
   a protected video (frames unavailable), re-watching a part (no duplicates), and a service worker restart mid-session.
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
