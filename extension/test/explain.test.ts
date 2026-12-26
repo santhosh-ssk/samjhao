@@ -1,0 +1,299 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { BoardPlan, CHALK, FADE_MS, HIGHLIGHT_MS, MAX_ELEMENTS, commandSpecs, type ElementFrame } from '../src/board-plan.js';
+import { validateDraw, type DrawCommand } from '../src/draw.js';
+import { ECHO_WINDOW_MS, EchoGuard, isUserSpeech, words } from '../src/echo.js';
+import { CONTEXT_MAX_SENTENCES, NO_CONTEXT_TEXT, buildContext, capLatest } from '../src/explain-context.js';
+import { askMessage, contextMessage, endedText, explainUrl, parseExplainEvent } from '../src/explain-messages.js';
+import { acceptMessage } from '../src/guard.js';
+import type { SentenceRow } from '../src/history.js';
+import { parseContentVideoReply } from '../src/messages.js';
+
+const cmd = (raw: Record<string, unknown>): DrawCommand => {
+  const c = validateDraw(raw);
+  assert.ok(c, JSON.stringify(raw));
+  return c;
+};
+
+// ---- board plan: commands → element specs ----
+
+test('board: every drawing command becomes element specs with plain attribute values', () => {
+  const line = commandSpecs(cmd({ t: 'line', id: 'l', x1: 0, y1: 0, x2: 30, y2: 40, color: 'yellow', sw: 4 }));
+  assert.deepEqual(line, [
+    { tag: 'line', ref: 'l', attrs: { x1: '0', y1: '0', x2: '30', y2: '40', stroke: CHALK.yellow, 'stroke-width': '4', fill: 'none' }, length: 50 },
+  ]);
+  const arrow = commandSpecs(cmd({ t: 'arrow', x1: 0, y1: 0, x2: 100, y2: 0 }));
+  assert.equal(arrow[0]?.tag, 'path');
+  assert.match(arrow[0]?.attrs['d'] ?? '', /^M 0 0 L 100 0 M [\d.]+ [\d.-]+ L 100 0 L [\d.]+ [\d.-]+$/);
+  assert.equal(arrow[0]?.length, 100 + 28);
+  const rect = commandSpecs(cmd({ t: 'rect', x: 10, y: 10, w: 50, h: 20 }));
+  assert.deepEqual([rect[0]?.tag, rect[0]?.attrs['width'], rect[0]?.attrs['height'], rect[0]?.length], ['rect', '50', '20', 140]);
+  const circle = commandSpecs(cmd({ t: 'circle', cx: 50, cy: 50, r: 10 }));
+  assert.ok(Math.abs((circle[0]?.length ?? 0) - 2 * Math.PI * 10) < 1e-9);
+  const ellipse = commandSpecs(cmd({ t: 'ellipse', cx: 50, cy: 50, rx: 10, ry: 10 }));
+  assert.ok(Math.abs((ellipse[0]?.length ?? 0) - 2 * Math.PI * 10) < 1e-9, 'a round ellipse is a circle');
+  const path = commandSpecs(cmd({ t: 'path', d: 'M 1 1 L 5 5' }));
+  assert.deepEqual([path[0]?.tag, path[0]?.attrs['d'], path[0]?.length], ['path', 'M 1 1 L 5 5', null]);
+  const text = commandSpecs(cmd({ t: 'text', x: 5, y: 30, text: '<b>hi</b>', size: 24, color: 'green' }));
+  assert.deepEqual(text, [
+    { tag: 'text', ref: null, attrs: { x: '5', y: '30', 'font-size': '24', fill: CHALK.green, stroke: 'none', 'text-anchor': 'start' }, text: '<b>hi</b>', length: null },
+  ]);
+  const brace = commandSpecs(cmd({ t: 'brace', id: 'b', x1: 100, y1: 100, x2: 300, y2: 100, label: 'mass' }));
+  assert.deepEqual(brace.map((s) => [s.tag, s.ref, s.text]), [['path', 'b', undefined], ['text', 'b', 'mass']]);
+  assert.match(brace[0]?.attrs['d'] ?? '', /^M 100 100 C .* M .* C .* 300 100$/);
+  for (const c of [{ t: 'clear' }, { t: 'highlight', ref: 'b' }, { t: 'erase', ref: 'b' }]) assert.deepEqual(commandSpecs(cmd(c)), []);
+  // no attribute name an element could act on, and no value outside numbers, path data and fixed words
+  for (const s of [...line, ...arrow, ...rect, ...circle, ...ellipse, ...path, ...text, ...brace]) {
+    for (const [k, v] of Object.entries(s.attrs)) {
+      assert.ok(!/^on|href|style/i.test(k), k);
+      assert.match(v, /^[\w #.,-]*$/, `${k}=${v}`);
+    }
+  }
+});
+
+// ---- board plan: timing ----
+
+const step = (id: number, draws: Record<string, unknown>[], estMs = 1000, say = `say ${id}`) => ({
+  id,
+  say,
+  draws: draws.map(cmd),
+  estMs,
+});
+const T = (x: number, y = 10, id?: string): Record<string, unknown> => ({ t: 'text', x, y, text: 'abcd', ...(id ? { id } : {}) });
+const progress = (fs: ElementFrame[]): number[] => fs.map((f) => Math.round(f.progress * 100) / 100);
+
+test('board: without voice, a step is shown at once and its commands revealed one after another across estMs', () => {
+  const p = new BoardPlan(false);
+  p.addStep(step(1, [T(1), T(2)], 1000));
+  assert.deepEqual(progress(p.frame(0)), [0]);
+  assert.equal(p.currentSay(), 'say 1');
+  assert.deepEqual(progress(p.frame(250)), [0.5]);
+  assert.deepEqual(progress(p.frame(500)), [1, 0]);
+  assert.deepEqual(progress(p.frame(750)), [1, 0.5]);
+  p.addStep(step(2, [T(3)], 400));
+  assert.deepEqual(progress(p.frame(999)), [1, 1], 'the next step waits for the first one’s time');
+  assert.deepEqual(progress(p.frame(1000)), [1, 1, 0]);
+  assert.equal(p.currentSay(), 'say 2');
+  assert.deepEqual(progress(p.frame(1200)), [1, 1, 0.5]);
+  assert.ok(p.busy());
+  p.frame(1400);
+  assert.ok(!p.busy());
+});
+
+test('board: with voice, a step starts with its audio; the real length shortens the reveal; an early end completes it', () => {
+  const p = new BoardPlan(true);
+  p.addStep(step(1, [T(1), T(2)], 2000));
+  assert.deepEqual(p.frame(0), [], 'nothing before the audio starts');
+  p.audioStart(1, 100);
+  assert.deepEqual(progress(p.frame(100)), [0]);
+  p.audioLength(1, 1000); // shorter than estMs: over 1 s
+  assert.deepEqual(progress(p.frame(350)), [0.5]);
+  assert.deepEqual(progress(p.frame(600)), [1, 0]);
+  p.audioEnd(1, 700); // audio ended early: all of it at once
+  assert.deepEqual(progress(p.frame(700)), [1, 1]);
+  assert.ok(!p.busy());
+
+  // a longer real length does not stretch the reveal past estMs
+  const q = new BoardPlan(true);
+  q.addStep(step(5, [T(1), T(2)], 1000));
+  q.audioStart(5, 0);
+  q.audioLength(5, 5000);
+  assert.deepEqual(progress(q.frame(500)), [1, 0]);
+});
+
+test('board: with voice, a step whose speech failed is shown on its own clock in its turn; a later audio start completes earlier steps', () => {
+  const p = new BoardPlan(true);
+  p.addStep(step(1, [T(1)], 500));
+  p.addStep(step(2, [T(2)], 500));
+  p.addStep(step(3, [T(3)], 500));
+  p.audioEnd(1, 0); // failed before playing
+  assert.deepEqual(progress(p.frame(0)), [0]);
+  assert.deepEqual(progress(p.frame(500)), [1], 'step 2 waits for its audio');
+  p.audioStart(3, 600); // step 2 never played: completed at once, then step 3
+  assert.deepEqual(progress(p.frame(600)), [1, 1, 0]);
+  assert.equal(p.currentSay(), 'say 3');
+  // a step with nothing to say gets no audio: it never waits for one
+  const q = new BoardPlan(true);
+  q.addStep(step(9, [T(1)], 0, ''));
+  assert.deepEqual(progress(q.frame(0)), [1]);
+});
+
+test('board: interrupt completes the step being drawn and discards the later ones', () => {
+  const p = new BoardPlan(false);
+  p.addStep(step(1, [T(1), T(2)], 1000));
+  p.addStep(step(2, [T(3)], 1000));
+  p.frame(0);
+  p.interrupt(100);
+  assert.deepEqual(progress(p.frame(100)), [1, 1]);
+  assert.deepEqual(progress(p.frame(5000)), [1, 1], 'step 2 never shows');
+  assert.ok(!p.busy());
+});
+
+test('board: highlight pulses for 1.2 s, erase fades the element out, clear wipes the board, an id drawn again replaces', () => {
+  const p = new BoardPlan(false);
+  p.addStep(step(1, [T(1, 10, 'a'), T(2, 10, 'b')], 0));
+  assert.equal(p.frame(0).length, 2);
+  p.addStep(step(2, [{ t: 'highlight', ref: 'a' }, { t: 'erase', ref: 'b' }], 0));
+  const f = p.frame(10);
+  assert.equal(f[0]?.highlight, 0);
+  assert.equal(f[1]?.fade, 1);
+  const g = p.frame(10 + FADE_MS / 2);
+  assert.ok((g[0]?.highlight ?? 0) > 0);
+  assert.ok(Math.abs((g[1]?.fade ?? 0) - 0.5) < 1e-9);
+  const h = p.frame(10 + HIGHLIGHT_MS);
+  assert.equal(h.length, 1, 'the erased element is gone');
+  assert.equal(h[0]?.highlight, null);
+  p.addStep(step(3, [T(9, 50, 'a')], 0));
+  const r = p.frame(2000);
+  assert.equal(r.length, 1);
+  assert.equal(r[0]?.spec.attrs['x'], '9', 'drawing id a again replaced the old a');
+  p.addStep(step(4, [{ t: 'clear' }, T(7)], 0));
+  const c = p.frame(3000);
+  assert.deepEqual(c.map((e) => e.spec.attrs['x']), ['7']);
+  p.clearBoard();
+  assert.deepEqual(p.frame(3001), []);
+});
+
+test('board: at most 150 elements, the oldest removed first', () => {
+  const p = new BoardPlan(false);
+  for (let i = 0; i < 40; i++) p.addStep(step(i + 1, [T(i), T(i), T(i), T(i)], 0));
+  let frames: ElementFrame[] = [];
+  for (let t = 0; t < 50; t++) frames = p.frame(t);
+  assert.equal(frames.length, MAX_ELEMENTS);
+  // 160 drawn: the 10 oldest (steps 1 and 2, and half of step 3) went first
+  assert.equal(frames[0]?.spec.attrs['x'], '2');
+  assert.equal(frames[MAX_ELEMENTS - 1]?.spec.attrs['x'], '39');
+});
+
+// ---- echo rule ----
+
+test('echo: heard text counts as the user only with 2 words not spoken by the agent in the last 8 s', () => {
+  assert.deepEqual(words('Hello, World! नमस्ते दुनिया 42'), ['hello', 'world', 'नमस्ते', 'दुनिया', '42']);
+  const recent = new Set(words('Water rises and forms clouds.'));
+  assert.equal(isUserSpeech('water, rises!', recent), false);
+  assert.equal(isUserSpeech('water rises why', recent), false, 'one new word is not enough');
+  assert.equal(isUserSpeech('but why does it', recent), true);
+  const g = new EchoGuard();
+  g.started(1, 'Paani garam hota hai');
+  assert.equal(g.isUser('paani garam', 0), false);
+  g.ended(1, 1000);
+  assert.equal(g.isUser('Paani GARAM hota', 1000 + ECHO_WINDOW_MS), false, 'still within 8 s of the end');
+  assert.equal(g.isUser('paani garam', 1001 + ECHO_WINDOW_MS), true, 'forgotten after 8 s');
+  g.started(2, 'still playing');
+  assert.equal(g.isUser('still playing', 1_000_000), false, 'a step still playing never expires');
+});
+
+// ---- context builder ----
+
+const row = (videoSec: number | null, source: string, seq = 0, targetLang = 'hi-IN'): SentenceRow => ({
+  videoKey: 'k',
+  seq,
+  videoSec,
+  videoEndSec: videoSec,
+  wallTime: 0,
+  sourceLang: 'en-IN',
+  source,
+  targetLang,
+  translated: null,
+});
+const entry = (id: number, source: string) => ({ epoch: 1, id, source, translated: `T(${source})` });
+
+test('context: stored sentences from 120 s before to 5 s after the pause, source text, once per spoken sentence', () => {
+  const stored = [
+    row(10, 'too early', 1),
+    row(200, 'in window', 2),
+    row(200, 'in window', 3, 'ta-IN'), // the same sentence stored for another subtitle language
+    row(304, 'just after', 4),
+    row(306, 'too late', 5),
+    row(null, 'no time', 6),
+    row(185, 'first', 7),
+  ];
+  const c = buildContext(300, stored, [entry(1, 'session line')]);
+  assert.deepEqual(c, {
+    videoSec: 300,
+    source: 'stored',
+    sentences: [
+      { sec: 185, text: 'first' },
+      { sec: 200, text: 'in window' },
+      { sec: 304, text: 'just after' },
+    ],
+  });
+});
+
+test('context: falls back to the session transcript, then to nothing; the latest kept within the caps', () => {
+  const s = buildContext(300, [row(10, 'far away')], [entry(1, 'one'), entry(2, ' two ')]);
+  assert.deepEqual(s, { videoSec: 300, source: 'session', sentences: [{ sec: null, text: 'one' }, { sec: null, text: 'two' }] });
+  assert.deepEqual(buildContext(null, null, [entry(1, 'x')])?.source, 'session');
+  assert.equal(buildContext(300, null, []), null);
+  assert.equal(buildContext(300, [], [entry(1, '   ')]), null);
+  assert.equal(NO_CONTEXT_TEXT, 'Play the video with Samjhao on first, then pause and ask.');
+  // without a known time, the latest stored sentences
+  assert.equal(buildContext(null, [row(5, 'a'), row(900, 'b')], [])?.sentences.length, 2);
+  const many = Array.from({ length: 300 }, (_, i) => ({ sec: i, text: `s${i}` }));
+  const kept = capLatest(many);
+  assert.equal(kept.length, CONTEXT_MAX_SENTENCES);
+  assert.equal(kept[kept.length - 1]?.text, 's299');
+  const big = capLatest(Array.from({ length: 10 }, (_, i) => ({ sec: i, text: 'x'.repeat(1000) })), 3500);
+  assert.deepEqual(big.map((x) => x.sec), [7, 8, 9]);
+});
+
+// ---- relay messages (D4) ----
+
+test('messages: every relay message of the call is parsed; malformed ones give null', () => {
+  assert.deepEqual(parseExplainEvent('{"type":"ready","userId":"dev:a","remainingSeconds":600,"voice":true,"maxMinutes":10}'), {
+    type: 'ready', remainingSeconds: 600, voice: true, maxMinutes: 10,
+  });
+  assert.equal(parseExplainEvent('{"type":"ready"}'), null);
+  assert.deepEqual(parseExplainEvent('{"type":"heard","text":"  why  is ","final":true}'), { type: 'heard', text: 'why is', final: true });
+  assert.deepEqual(parseExplainEvent('{"type":"heard","text":"so"}'), { type: 'heard', text: 'so', final: false });
+  assert.deepEqual(parseExplainEvent('{"type":"turn_start","turn":2}'), { type: 'turn_start', turn: 2 });
+  assert.equal(parseExplainEvent('{"type":"turn_start","turn":-1}'), null);
+  const s = parseExplainEvent(JSON.stringify({
+    type: 'step', turn: 1, id: 3, say: 'x'.repeat(300), estMs: 1e9,
+    draws: [{ t: 'text', x: 1, y: 1, text: 'ok' }, { t: 'image', href: 'javascript:alert(1)' }, { t: 'path', d: 'M 0 0 "><script>' }],
+  }));
+  assert.ok(s && s.type === 'step');
+  assert.equal(s.say.length, 220);
+  assert.equal(s.estMs, 60_000);
+  assert.deepEqual(s.draws.map((d) => d.t), ['text'], 'the drawing rule runs again in the extension');
+  assert.equal(parseExplainEvent('{"type":"step","turn":1,"id":1.5,"say":"a"}'), null);
+  assert.deepEqual(parseExplainEvent('{"type":"audio_start","id":3,"sampleRate":24000}'), { type: 'audio_start', id: 3, sampleRate: 24000 });
+  assert.deepEqual(parseExplainEvent('{"type":"audio_end","id":3}'), { type: 'audio_end', id: 3 });
+  assert.deepEqual(parseExplainEvent('{"type":"audio_end","id":3,"error":"tts_failed"}'), { type: 'audio_end', id: 3, error: 'tts_failed' });
+  assert.deepEqual(parseExplainEvent('{"type":"audio_end","id":3,"error":"<b>"}'), { type: 'audio_end', id: 3 });
+  for (const reason of ['done', 'interrupted', 'error', 'limit']) {
+    assert.deepEqual(parseExplainEvent(JSON.stringify({ type: 'turn_end', turn: 1, reason })), { type: 'turn_end', turn: 1, reason });
+  }
+  assert.equal(parseExplainEvent('{"type":"turn_end","turn":1,"reason":"later"}'), null);
+  assert.deepEqual(parseExplainEvent('{"type":"usage","usedSeconds":3,"remainingSeconds":597,"sessionInr":0.1}'), { type: 'usage', remainingSeconds: 597 });
+  assert.deepEqual(parseExplainEvent('{"type":"error","code":"limit"}'), { type: 'error', code: 'limit' });
+  assert.equal(parseExplainEvent('{"type":"error","code":"<script>"}'), null);
+  assert.equal(parseExplainEvent('nope'), null);
+  assert.equal(parseExplainEvent('{"type":"partial","text":"x"}'), null);
+});
+
+test('messages: what the side view sends; ended lines in plain words', () => {
+  assert.equal(explainUrl('ws://localhost:8787', 'hi-IN', ''), 'ws://localhost:8787/explain?lang=hi-IN');
+  assert.equal(explainUrl('wss://r.example', 'ta-IN', 'priya'), 'wss://r.example/explain?lang=ta-IN&speaker=priya');
+  assert.equal(askMessage('   '), null);
+  assert.equal(JSON.parse(askMessage('y'.repeat(600)) ?? '{}').text.length, 500);
+  assert.deepEqual(JSON.parse(contextMessage(75, [{ sec: 70, text: 'a' }])), { type: 'context', videoSec: 75, sentences: [{ sec: 70, text: 'a' }] });
+  assert.match(endedText('limit'), /limit/);
+  assert.match(endedText('quota'), /free minutes/);
+  assert.equal(endedText(null), 'Ended.');
+  assert.match(endedText('something_new'), /went wrong/);
+});
+
+test('videoControl: only the side view may send it; a content script reply is checked', () => {
+  const ID = 'abcdefghijklmnopabcdefghijklmnop';
+  const page = { id: ID, url: `chrome-extension://${ID}/sidepanel.html` };
+  const content = { id: ID, url: 'https://example.com/', tab: {}, frameId: 0, documentLifecycle: 'active' };
+  const offscreen = { id: ID, url: `chrome-extension://${ID}/offscreen.html` };
+  assert.equal(acceptMessage('videoControl', page, ID), true);
+  assert.equal(acceptMessage('videoControl', content, ID), false);
+  assert.equal(acceptMessage('videoControl', offscreen, ID), false);
+  assert.deepEqual(parseContentVideoReply({ ok: true, currentTime: 75.5, paused: false }), { ok: true, videoSec: 75.5, wasPaused: false });
+  assert.deepEqual(parseContentVideoReply({ ok: true, currentTime: -3, paused: true }), { ok: true, videoSec: null, wasPaused: true });
+  assert.deepEqual(parseContentVideoReply({ ok: true, currentTime: 'x' }), { ok: true, videoSec: null, wasPaused: false });
+  assert.deepEqual(parseContentVideoReply(null), { ok: false, videoSec: null, wasPaused: false });
+});

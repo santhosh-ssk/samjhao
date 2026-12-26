@@ -231,6 +231,8 @@ export type ToBackground =
   /** Deletes one stored video (record, sentences, frames), or all of them. */
   | { to: 'background'; type: 'deleteVideo'; key: string }
   | { to: 'background'; type: 'deleteAllVideos' }
+  /** Explain: pause or play the tab's video; answered with a `VideoControlReply`. */
+  | { to: 'background'; type: 'videoControl'; tabId: number; action: VideoAction }
   // from the content script
   | { to: 'background'; type: 'getState' }
   | { to: 'background'; type: 'openSidePanel' }
@@ -275,6 +277,39 @@ export interface FrameMessage {
   dataUrl: string;
 }
 
+export type VideoAction = 'pause' | 'play';
+
+/** The service worker's answer to the side view's `videoControl`. */
+export interface VideoControlReply {
+  /** The tab's content script found a video and acted on it. */
+  ok: boolean;
+  /** The video's time when it was paused (or played), null when not known. */
+  videoSec: number | null;
+  /** The video was already paused before a `pause`. */
+  wasPaused: boolean;
+  /** The tab's stored-video key, null when not known or in an incognito tab. */
+  key: string | null;
+  incognito: boolean;
+}
+
+/** The content script's answer to `videoControl`. */
+export interface ContentVideoReply {
+  ok: boolean;
+  currentTime?: number;
+  paused?: boolean;
+}
+
+/** A content script's `videoControl` answer, checked (a page can shape it). */
+export function parseContentVideoReply(r: unknown): { ok: boolean; videoSec: number | null; wasPaused: boolean } {
+  if (!isObj(r) || r.ok !== true) return { ok: false, videoSec: null, wasPaused: false };
+  const t = r.currentTime;
+  return {
+    ok: true,
+    videoSec: isNum(t) && t >= 0 && t <= 1_000_000 ? t : null,
+    wasPaused: r.paused === true,
+  };
+}
+
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {
   session: Session;
@@ -297,6 +332,8 @@ export type ToContent =
   /** Answered with `{ ok: true }`: tells the service worker the content script is present. */
   | { to: 'content'; type: 'ping' }
   | { to: 'content'; type: 'session'; session: Session }
+  /** Explain: pause or play the page's video; answered with a `ContentVideoReply`. */
+  | { to: 'content'; type: 'videoControl'; action: VideoAction }
   | { to: 'content'; type: 'relay'; event: ForwardedRelayEvent };
 
 export type AnyMessage = ToBackground | ToOffscreen | ToContent;
