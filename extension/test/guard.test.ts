@@ -118,18 +118,20 @@ test('parseVideoTime: numbers in range and a boolean, nothing else', () => {
 });
 
 test('parseFrame: a JPEG data URL of at most 200 KB and at most 480×960', () => {
-  const jpeg = `data:image/jpeg;base64,/9j/${'A'.repeat(1000)}==`;
+  const jpeg = `data:image/jpeg;base64,/9j/${'A'.repeat(998)}==`;
   const ok = { to: 'background', type: 'frame', videoSec: 30, width: 480, height: 270, dataUrl: jpeg };
   assert.deepEqual(parseFrame(ok), { videoSec: 30, width: 480, height: 270, dataUrl: jpeg });
-  const atLimit = `data:image/jpeg;base64,/9j/${'A'.repeat(MAX_FRAME_CHARS - 27)}`;
-  assert.equal(atLimit.length, MAX_FRAME_CHARS);
+  // the largest whole base64 body within 200 KB (the prefix is 23 characters)
+  const atLimit = `data:image/jpeg;base64,/9j/${'A'.repeat(204_772)}`;
+  assert.ok(atLimit.length <= MAX_FRAME_CHARS && atLimit.length + 4 > MAX_FRAME_CHARS);
   assert.ok(parseFrame({ ...ok, dataUrl: atLimit }));
   for (const bad of [
-    { ...ok, dataUrl: `${atLimit}A` }, // oversize
+    { ...ok, dataUrl: `${atLimit}AAAA` }, // oversize
     { ...ok, dataUrl: 'data:image/png;base64,/9j/AAAA' },
     { ...ok, dataUrl: 'data:text/html;base64,PHNjcmlwdD4=' },
     { ...ok, dataUrl: 'data:image/jpeg;base64,PHNjcmlwdD4=' }, // not JPEG bytes
     { ...ok, dataUrl: 'data:image/jpeg;base64,/9j/<script>' },
+    { ...ok, dataUrl: 'data:image/jpeg;base64,/9j/AAAAA' }, // not a whole number of base64 groups
     { ...ok, dataUrl: 'javascript:alert(1)' },
     { ...ok, dataUrl: 42 },
     { ...ok, width: 481 },

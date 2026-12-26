@@ -188,6 +188,11 @@ test('frames: at most 300 per video, then none; framesUnavailable is recorded', 
   const v = await reader.getVideo(info().key);
   assert.equal(v?.framesUnavailable, true);
   assert.equal(v?.durationSec, 1120, 'an unknown duration keeps the known one');
+  // a record created with the previous video's title (single-page site) is corrected by a later title
+  await store.updateVideo(info(undefined, { title: 'The right title' }));
+  assert.equal((await reader.getVideo(info().key))?.title, 'The right title');
+  await store.updateVideo(info(undefined, { title: '' }));
+  assert.equal((await reader.getVideo(info().key))?.title, 'The right title', 'an empty title keeps the known one');
   await store.updateVideo(info('never:seen'));
   assert.equal(await reader.getVideo('never:seen'), null, 'updateVideo never creates a record');
 });

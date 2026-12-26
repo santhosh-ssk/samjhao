@@ -17,7 +17,8 @@ test('nextPage: the same video keeps its info, another starts afresh, a bad link
   assert.deepEqual(first, { key: 'youtube:abcdefghijk', url: `${YT}&t=5`, site: 'www.youtube.com', title: 'A talk', durationSec: 600, framesUnavailable: false });
   const same = nextPage(first, `${YT}&t=99`, 'Other title', null, true);
   assert.equal(same?.url, `${YT}&t=5`, 'url as first seen');
-  assert.equal(same?.title, 'A talk');
+  assert.equal(same?.title, 'Other title', 'the latest title wins (a single-page site updates it after the link)');
+  assert.equal(nextPage(same, YT, undefined, null, false)?.title, 'Other title', 'no title keeps the known one');
   assert.equal(same?.durationSec, 600, 'unknown duration keeps the known one');
   assert.equal(same?.framesUnavailable, true);
   const other = nextPage(same, 'https://youtu.be/zyxwvutsrqp', undefined, null, false);

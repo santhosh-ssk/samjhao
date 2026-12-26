@@ -91,7 +91,8 @@ export function nextPage(
   if (prev && prev.key === k.key) {
     return {
       ...prev,
-      title: prev.title || cleanTitle(title),
+      // the latest title wins: a single-page site updates it a little after the link
+      title: cleanTitle(title) || prev.title,
       durationSec: durationSec ?? prev.durationSec,
       framesUnavailable: prev.framesUnavailable || framesUnavailable,
     };

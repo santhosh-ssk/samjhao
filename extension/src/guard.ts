@@ -112,6 +112,6 @@ export function parseFrame(m: unknown): FrameReport | null {
   if (typeof d !== 'string' || d.length > MAX_FRAME_CHARS || !d.startsWith(JPEG_PREFIX)) return null;
   // the bytes must start like a JPEG (FF D8 FF is `/9j/` in base64)
   const body = d.slice(JPEG_PREFIX.length);
-  if (!body.startsWith('/9j/') || !BASE64.test(body)) return null;
+  if (!body.startsWith('/9j/') || body.length % 4 !== 0 || !BASE64.test(body)) return null;
   return { videoSec: m.videoSec, width: m.width, height: m.height, dataUrl: d };
 }

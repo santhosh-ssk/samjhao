@@ -53,6 +53,8 @@ const FORWARDED_TYPES: ReadonlySet<string> = new Set<ForwardedRelayEvent['type']
   'error',
 ]);
 const PING_MS = 1_000;
+/** `videoTime` reports closer together than this are dropped. */
+const MIN_REPORT_MS = 200;
 
 /**
  * The stored session also remembers the page origin, so a cross-origin navigation can end it, and the session id the
@@ -452,9 +454,12 @@ function onMessage(
         if (!mayRecord(tabId, s)) return;
         const h = await getHistory();
         if (h.sessionId === null || h.sessionId !== s.sessionId) return;
+        // a page firing `seeked` in a loop costs at most five writes a second
+        const now = Date.now();
+        if (h.time !== null && now - h.time.at >= 0 && now - h.time.at < MIN_REPORT_MS) return;
         // the top frame's own address: on a single-page site it follows the video being watched
         const page = nextPage(h.page, sender.url, sender.tab?.title, t.duration, t.framesUnavailable);
-        await setHistory({ page, time: { sec: t.currentTime, durationSec: t.duration, paused: t.paused, at: Date.now() } });
+        await setHistory({ page, time: { sec: t.currentTime, durationSec: t.duration, paused: t.paused, at: now } });
         if (page && pageChanged(h.page, page) && (await currentSettings()).remember) {
           void history.updateVideo(page).then(() => historyChanged(page.key), logHistoryError('video'));
         }

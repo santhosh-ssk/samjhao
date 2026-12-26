@@ -155,6 +155,11 @@ Added:
     `getFrames`, `nearestFrame`, `coverage`).
   - Offline tests on an in-memory store: link normalisation, duplicate rule, frame keep rule, time stamping, guard,
     eviction and cascade delete, coverage, export shape, `m:ss`, read interface. Not yet tried in a browser.
+  - Independent review: two essential findings fixed before merge (the video time stopped being reported while the
+    tab was hidden, so sentences heard from another tab had no time; a record could keep the previous video's title
+    after a YouTube in-page move: the latest non-empty title now wins). Also fixed: `videoTime` reports under 200 ms
+    apart are dropped, frame base64 must be whole groups, detached thumbnails are no longer observed, "Clear this
+    video" on a past video leaves the live list alone. Deferred items are listed in the review record.
 
 Next:
 - Load the history build on the host: a YouTube video end to end (transcript times, frames, History, export, delete),

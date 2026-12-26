@@ -236,7 +236,7 @@ export class HistoryStore {
       return {
         ...have,
         lastSeen: now,
-        title: have.title || cleanTitle(info.title),
+        title: cleanTitle(info.title) || have.title,
         durationSec: info.durationSec ?? have.durationSec,
         framesUnavailable: have.framesUnavailable || info.framesUnavailable,
       };
@@ -329,8 +329,8 @@ export class HistoryStore {
   }
 
   /**
-   * Refreshes the duration, last-seen time and `framesUnavailable` of a video that is already stored; never creates one
-   * (a new record takes them from the `VideoInfo` of its first sentence or frame).
+   * Refreshes the title (a non-empty one wins), duration, last-seen time and `framesUnavailable` of a video that is
+   * already stored; never creates one (a new record takes them from the `VideoInfo` of its first sentence or frame).
    */
   updateVideo(info: VideoInfo): Promise<void> {
     return this.serial(async () => {
@@ -342,6 +342,7 @@ export class HistoryStore {
           video: {
             ...have,
             lastSeen: this.now(),
+            title: cleanTitle(info.title) || have.title,
             durationSec: info.durationSec ?? have.durationSec,
             framesUnavailable: have.framesUnavailable || info.framesUnavailable,
           },

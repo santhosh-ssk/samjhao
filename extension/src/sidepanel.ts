@@ -286,6 +286,12 @@ function line(cls: string, text: string): HTMLDivElement {
 }
 
 function showItems(items: HTMLElement[]): void {
+  // thumbnails of the list being replaced are not watched any more
+  thumbObserver.disconnect();
+  for (const img of items.flatMap((i) => [...i.querySelectorAll<HTMLImageElement>('img[data-pending]')])) {
+    delete img.dataset.pending;
+    thumbObserver.observe(img);
+  }
   tList.replaceChildren(...items);
   tList.hidden = items.length === 0;
   tEmpty.hidden = items.length > 0;
@@ -331,7 +337,7 @@ function showStored(video: VideoRecord | null, sentences: SentenceRow[], frames:
         img.dataset.seq = String(i.row.seq);
         const url = frameUrls.get(i.row.seq);
         if (url !== undefined) img.src = url;
-        else thumbObserver.observe(img);
+        else img.dataset.pending = '1'; // observed once in the list (showItems)
         item.append(time, img);
       } else if (i.row.translated === null) item.append(time, line('t-main', i.row.source));
       else item.append(time, line('t-orig', i.row.source), line('t-main', i.row.translated));
@@ -454,7 +460,8 @@ tJump.addEventListener('click', () => {
 });
 // clears this session's list, and the stored record of the video shown
 confirmButton(tClear, 'Clear this video', () => {
-  send({ to: 'background', type: 'clearTranscript' });
+  // the live list belongs to the current video: a past one opened with "View" leaves it alone
+  if (!useStored() || viewedKey === currentKey) send({ to: 'background', type: 'clearTranscript' });
   if (useStored() && viewedKey !== null) deleteVideo(viewedKey);
 });
 

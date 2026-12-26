@@ -86,15 +86,16 @@ export class HistoryCapture {
   }
 
   private tick(): void {
-    if (!this.active || document.hidden) return;
+    if (!this.active) return;
     if (this.video && !this.video.isConnected) this.setVideo(null);
+    // the time is reported in a hidden tab too (the user may listen from another tab); frames are not checked there
     this.report();
     this.checkFrame();
   }
 
   private checkFrame(): void {
     const v = this.video;
-    if (!v || !this.keepFrames || this.unavailable || this.keeper.full) return;
+    if (!v || document.hidden || !this.keepFrames || this.unavailable || this.keeper.full) return;
     if (v.paused || v.ended || v.readyState < 2) return;
     const size = frameSize(v.videoWidth, v.videoHeight);
     if (!size) return;

@@ -361,7 +361,7 @@ those from a tab, and only from the top frame of an active page (not one being p
 back/forward cache; such a page asks again once it is shown). `videoTime` and `frame` are ignored unless a session is
 live on that very tab, and are type-checked and capped: times are finite numbers from 0 to 1,000,000 s, a frame is a
 `data:image/jpeg;base64,` URL of at most 200 KB whose bytes start like a JPEG, at most 480×960, and the service worker
-keeps frames at least 3.5 s apart whatever arrives. Stored titles and text are shown with `textContent` only; the
+keeps frames at least 3.5 s apart and drops `videoTime` reports less than 200 ms apart whatever arrives. Stored titles and text are shown with `textContent` only; the
 only URLs made from stored data are object URLs of frames the extension stored, and "Open" accepts only http(s)
 links. `start`, `stop`, `clearTranscript`, `deleteVideo` and `deleteAllVideos` are
 accepted only from the side view, offscreen events (`offscreenStatus`, `offscreenRelay`, `offscreenTiming`,
