@@ -203,6 +203,8 @@ export class ExplainCall {
   private stt: SttConnection | undefined;
   private sttOpen = false;
   private sttOpens = 0;
+  /** `mic_unavailable` was sent: speech-to-text will not be opened again in this call. */
+  private micUnavailableSent = false;
   private pendingFrames: Buffer[] = [];
 
   private forwardedBytes = 0;
@@ -354,6 +356,7 @@ export class ExplainCall {
     }
     this.ensureStt();
     if (!this.sttOpen) {
+      if (!this.stt && this.sttOpens >= MAX_STT_OPENS) this.micUnavailable();
       if (!this.stt || this.pendingFrames.length >= MAX_PENDING_FRAMES) this.droppedFrames++;
       else this.pendingFrames.push(frame);
       return;
@@ -405,6 +408,14 @@ export class ExplainCall {
     });
     this.stt = conn;
     this.connectTimer = setTimeout(drop, this.timers.sttConnectTimeoutMs);
+  }
+
+  /** The open cap is reached: the client is told once and switches to typed questions; the call goes on. */
+  private micUnavailable(): void {
+    if (this.micUnavailableSent) return;
+    this.micUnavailableSent = true;
+    this.send({ type: 'error', code: 'mic_unavailable' });
+    this.deps.log('stt_unavailable', { user: this.userId, opens: this.sttOpens });
   }
 
   private heard(text: string, final: boolean): void {
@@ -642,8 +653,10 @@ export class ExplainCall {
     turn.finished = true;
     if (this.current === turn) this.current = null;
     this.remember(turn);
-    this.send({ type: 'turn_end', turn: turn.n, reason: turn.reason });
-    this.logTurn(turn, turn.reason);
+    // an answer that ended without a single step gave the user nothing: it is reported as failed
+    const reason = turn.reason === 'done' && turn.steps === 0 ? 'error' : turn.reason;
+    this.send({ type: 'turn_end', turn: turn.n, reason });
+    this.logTurn(turn, reason);
   }
 
   /** `stop`, or a new `begin` / `ask`: the chat and every speech request of the turn are aborted at once. */

@@ -4,7 +4,15 @@ import { BoardPlan, CHALK, FADE_MS, HIGHLIGHT_MS, MAX_ELEMENTS, commandSpecs, ty
 import { validateDraw, type DrawCommand } from '../src/draw.js';
 import { ECHO_WINDOW_MS, EchoGuard, isUserSpeech, words } from '../src/echo.js';
 import { CONTEXT_MAX_SENTENCES, NO_CONTEXT_TEXT, buildContext, capLatest } from '../src/explain-context.js';
-import { askMessage, contextMessage, endedText, explainUrl, parseExplainEvent } from '../src/explain-messages.js';
+import {
+  MIC_LOST_TEXT,
+  MIC_UNAVAILABLE,
+  askMessage,
+  contextMessage,
+  endedText,
+  explainUrl,
+  parseExplainEvent,
+} from '../src/explain-messages.js';
 import { contextSource, type SourceInput } from '../src/explain-source.js';
 import { CancelToken, undoStart } from '../src/explain-start.js';
 import { StepStarts, type StepStartHooks } from '../src/step-starts.js';
@@ -480,6 +488,9 @@ test('messages: every relay message of the call is parsed; malformed ones give n
   assert.equal(parseExplainEvent('{"type":"turn_end","turn":1,"reason":"later"}'), null);
   assert.deepEqual(parseExplainEvent('{"type":"usage","usedSeconds":3,"remainingSeconds":597,"sessionInr":0.1}'), { type: 'usage', remainingSeconds: 597 });
   assert.deepEqual(parseExplainEvent('{"type":"error","code":"limit"}'), { type: 'error', code: 'limit' });
+  // round 2 (F6): the one error that leaves the call open, and the line shown with the text box
+  assert.deepEqual(parseExplainEvent('{"type":"error","code":"mic_unavailable"}'), { type: 'error', code: MIC_UNAVAILABLE });
+  assert.equal(MIC_LOST_TEXT, "I can't hear the microphone any more — type your question.");
   assert.equal(parseExplainEvent('{"type":"error","code":"<script>"}'), null);
   assert.equal(parseExplainEvent('nope'), null);
   assert.equal(parseExplainEvent('{"type":"partial","text":"x"}'), null);

@@ -38,7 +38,8 @@ export interface ChatOptions {
   totalTimeoutMs?: number;
 }
 
-export type ChatErrorCode = 'aborted' | 'timeout' | 'network' | 'http' | 'malformed';
+/** `upstream`: an `error` object inside a 200 stream. */
+export type ChatErrorCode = 'aborted' | 'timeout' | 'network' | 'http' | 'malformed' | 'upstream';
 
 export class ChatError extends Error {
   constructor(
@@ -166,7 +167,9 @@ async function attemptOnce(
         return;
       }
       if (typeof msg !== 'object' || msg === null) return;
-      const m = msg as { choices?: unknown; usage?: unknown };
+      const m = msg as { choices?: unknown; usage?: unknown; error?: unknown };
+      // the service failed mid-answer although the status was 200: the answer is not complete (its text is not kept)
+      if (m.error !== undefined && m.error !== null) throw new ChatError('upstream');
       const choice = Array.isArray(m.choices)
         ? (m.choices[0] as { delta?: unknown; finish_reason?: unknown } | undefined)
         : undefined;

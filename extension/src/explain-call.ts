@@ -11,6 +11,7 @@ import {
   beginMessage,
   contextMessage,
   explainUrl,
+  MIC_UNAVAILABLE,
   parseExplainEvent,
   stopMessage,
   type ExplainEvent,
@@ -41,6 +42,8 @@ export interface CallUi {
   remaining(seconds: number): void;
   /** An answer could not be finished (`turn_end` with `error`). */
   answerFailed(): void;
+  /** The relay stopped hearing the microphone (`mic_unavailable`): questions are typed from now on. */
+  micLost(): void;
 }
 
 export interface CallOptions {
@@ -92,6 +95,8 @@ export class ExplainCall {
   private over = false;
   private opened = false;
   private muted = false;
+  /** The relay will not hear the microphone again: it is released and questions are typed. */
+  private micLost = false;
   /** An answer was asked for and its `turn_end` has not come. */
   private awaiting = false;
   private turn = -1;
@@ -155,7 +160,7 @@ export class ExplainCall {
   }
 
   get hasMic(): boolean {
-    return this.o.mic !== null;
+    return this.o.mic !== null && !this.micLost;
   }
 
   /** Mute the microphone: nothing is sent (or metered) while muted. */
@@ -213,7 +218,7 @@ export class ExplainCall {
   private async startMic(stream: MediaStream): Promise<void> {
     try {
       await this.ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
-      if (this.over) return;
+      if (this.over || this.micLost) return;
       const resampler = new Resampler(this.ctx.sampleRate);
       const source = this.ctx.createMediaStreamSource(stream);
       // the worklet outputs silence; connecting it keeps it processing (the microphone itself is not played)
@@ -230,6 +235,18 @@ export class ExplainCall {
     } catch {
       // without the worklet the call goes on; questions can still be typed
     }
+  }
+
+  /** `mic_unavailable`: the microphone is released (nothing more is sent) and the text box takes its place. */
+  private loseMic(): void {
+    if (this.micLost || this.o.mic === null) return;
+    this.micLost = true;
+    if (this.worklet) this.worklet.port.onmessage = null;
+    this.micSource?.disconnect();
+    this.worklet?.disconnect();
+    for (const t of this.o.mic.getTracks()) t.stop();
+    this.queue.clear();
+    this.o.ui.micLost();
   }
 
   private flush(): void {
@@ -300,6 +317,11 @@ export class ExplainCall {
         this.o.ui.remaining(e.remainingSeconds);
         break;
       case 'error':
+        // the one error that does not end the call
+        if (e.code === MIC_UNAVAILABLE) {
+          this.loseMic();
+          break;
+        }
         this.end(e.code);
         return;
     }

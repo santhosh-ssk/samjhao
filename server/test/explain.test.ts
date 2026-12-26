@@ -520,6 +520,60 @@ test('explain: an answer cut at max_tokens (finish_reason length) does not speak
   await r2.close();
 });
 
+test('explain: once speech-to-text may not be opened again, mic_unavailable is sent once and the call goes on', async () => {
+  const r = await rig([answer([LINE1])]);
+  const c = await start(r, 'lang=gu-IN');
+  // the speech service closes every socket: the relay opens at most five
+  for (let n = 1; n <= 5; n++) {
+    c.ws.send(Buffer.alloc(320), { binary: true });
+    await until(() => r.stt.sockets.length === n, `socket ${n}`);
+    await until(() => r.stt.frames.length === n, `frame ${n} forwarded`);
+    r.stt.sockets[n - 1]?.close();
+    await sleep(30);
+  }
+  assert.ok(!c.events.some((e) => e['type'] === 'error'));
+  c.ws.send(Buffer.alloc(320), { binary: true });
+  c.ws.send(Buffer.alloc(320), { binary: true });
+  const err = await c.waitFor((m) => m['type'] === 'error');
+  assert.equal(err['code'], 'mic_unavailable');
+  await sleep(50);
+  assert.equal(c.events.filter((e) => e['type'] === 'error').length, 1, 'sent once');
+  assert.equal(r.stt.sockets.length, 5, 'no sixth socket');
+  // the call is still open: a typed question is answered
+  c.send({ type: 'ask', text: QUESTION });
+  assert.equal((await c.waitFor((m) => m['type'] === 'turn_end'))['reason'], 'done');
+  assert.ok(r.logs.some((l) => l['event'] === 'stt_unavailable'));
+  assertCleanLogs(r.logs);
+  await r.close();
+});
+
+test('explain: an error object inside a 200 chat stream ends the turn with error, not done', async () => {
+  const failing: Handler = (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(`${delta(`${LINE1}\n`)}data: ${JSON.stringify({ error: { message: 'overloaded', code: 500 } })}\n\ndata: [DONE]\n\n`);
+  };
+  const r = await rig([failing]);
+  const c = await start(r, 'lang=gu-IN');
+  c.send({ type: 'begin' });
+  const end = await c.waitFor((m) => m['type'] === 'turn_end');
+  assert.equal(end['reason'], 'error');
+  assert.deepEqual(r.logs.filter((l) => l['event'] === 'chat_failed').map((l) => l['code']), ['upstream']);
+  assert.ok(!JSON.stringify(r.logs).includes('overloaded'), 'the upstream message is not logged');
+  await r.close();
+});
+
+test('explain: a turn that ends done with zero steps is reported as error', async () => {
+  const r = await rig([answer(['```json', '```', '{"say":""}'])]);
+  const c = await start(r, 'lang=gu-IN');
+  c.send({ type: 'begin' });
+  const end = await c.waitFor((m) => m['type'] === 'turn_end');
+  assert.equal(end['reason'], 'error');
+  assert.equal(c.events.filter((e) => e['type'] === 'step').length, 0);
+  // the call goes on
+  assert.ok(!c.events.some((e) => e['type'] === 'error'));
+  await r.close();
+});
+
 test('explain: a failed speech request sends audio_end with an error and the answer goes on', async () => {
   const tts: TtsHandler = (res, _body, n) => {
     if (n <= 2) {

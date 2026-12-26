@@ -151,6 +151,10 @@ export function explainUrl(relayUrl: string, lang: string, speaker: string): str
   return speaker === '' ? url : `${url}&speaker=${encodeURIComponent(speaker)}`;
 }
 
+/** The relay will not hear the microphone again in this call (its speech-to-text open cap); the call goes on. */
+export const MIC_UNAVAILABLE = 'mic_unavailable';
+export const MIC_LOST_TEXT = "I can't hear the microphone any more — type your question.";
+
 /** What the status line says when a call ends with a relay or local code. */
 export function endedText(code: string | null): string {
   switch (code) {

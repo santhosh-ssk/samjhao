@@ -86,6 +86,21 @@ test('chat: finish_reason is read (length: cut at max_tokens); none gives null',
   f.close();
 });
 
+test('chat: an error object inside a 200 stream rejects with upstream (no retry)', async () => {
+  const f = await fakeChat([
+    (_req, res) => {
+      res.writeHead(200);
+      res.end(`${sse({ error: { message: 'model overloaded' } })}data: [DONE]\n\n`);
+    },
+  ]);
+  await assert.rejects(
+    chatStream(cfg(f.url), msgs, { signal: new AbortController().signal, onContent: () => {} }),
+    (e: unknown) => e instanceof ChatError && e.code === 'upstream' && !e.message.includes('overloaded'),
+  );
+  assert.equal(f.bodies.length, 1);
+  f.close();
+});
+
 test('chat: reasoning_effort is sent only when set', async () => {
   const ok: Handler = (_req, res) => {
     res.writeHead(200);

@@ -4,7 +4,7 @@
 import { Board } from './board.js';
 import { ExplainCall, type CallStatus } from './explain-call.js';
 import { NO_CONTEXT_TEXT, buildContext, CONTEXT_AFTER_SEC, CONTEXT_BEFORE_SEC } from './explain-context.js';
-import { endedText } from './explain-messages.js';
+import { MIC_LOST_TEXT, endedText } from './explain-messages.js';
 import { CancelToken, undoStart } from './explain-start.js';
 import type { HistoryReader } from './history-read.js';
 import { LOCAL_CODES, type ToBackground, type VideoControlReply } from './messages.js';
@@ -60,6 +60,8 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
   let starting = false;
   /** The start in progress, cancelled when the tab is left or the side view closes before the call exists. */
   let pendingStart: CancelToken | null = null;
+  /** The relay stopped hearing the microphone: questions are typed for the rest of the call. */
+  let micLost = false;
   let callTabId: number | null = null;
   let micTabOpened = false;
   let available = true;
@@ -75,7 +77,7 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
     stopBtn.hidden = !(live && call?.speaking());
     muteBtn.disabled = !(live && call?.hasMic);
     askForm.hidden = !(live && !call?.hasMic);
-    if (s !== undefined) status.textContent = STATUS[s];
+    if (s !== undefined) status.textContent = s === 'ready' && micLost ? MIC_LOST_TEXT : STATUS[s];
     else if (!live && !starting) status.textContent = endedLine ?? (available ? 'Ready' : NO_CONTEXT_TEXT);
   }
 
@@ -102,6 +104,7 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
     if (call || starting) return;
     starting = true;
     endedLine = null;
+    micLost = false;
     const token = new CancelToken();
     pendingStart = token;
     render();
@@ -171,6 +174,12 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
             },
             answerFailed: () => {
               caption.textContent = "Couldn't finish that answer. Ask again.";
+            },
+            micLost: () => {
+              // the call's next status shows the text box and the line
+              micLost = true;
+              muteBtn.setAttribute('aria-pressed', 'false');
+              muteBtn.textContent = 'Mute microphone';
             },
             ended: (code) => {
               call = null;
