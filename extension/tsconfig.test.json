@@ -12,6 +12,7 @@
     "src/guard.ts",
     "src/history.ts",
     "src/history-read.ts",
+    "src/history-state.ts",
     "src/languages.ts",
     "src/messages.ts",
     "src/panel-view.ts",

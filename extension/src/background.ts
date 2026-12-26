@@ -1,19 +1,35 @@
 // Service worker: starts and stops sessions, keeps their state in chrome.storage.session (the worker may be
 // suspended at any time), and relays the offscreen document's events to the session's tab.
-import { acceptMessage, isCurrentSession } from './guard.js';
+import { MIN_GAP_MS } from './frame-keep.js';
+import { acceptMessage, isCurrentSession, mayRecord, parseFrame, parseVideoTime } from './guard.js';
+import {
+  EMPTY_HISTORY_STATE,
+  HISTORY_KEY,
+  HISTORY_REV_KEY,
+  addPending,
+  nextPage,
+  pageChanged,
+  parseHistoryState,
+  takePending,
+  type HistoryState,
+} from './history-state.js';
+import { HistoryStore, cutTime, startFromHeard } from './history.js';
+import { idbBackend } from './history-idb.js';
 import {
   IDLE_SESSION,
   LOCAL_CODES,
   SESSION_KEY,
   isMessageTo,
   type ForwardedRelayEvent,
+  type RelayFinal,
   type Session,
   type StateReply,
   type ToBackground,
   type ToContent,
   type ToOffscreen,
 } from './messages.js';
-import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings } from './settings.js';
+import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings, type Settings } from './settings.js';
+import { MAX_URL_CHARS } from './video-key.js';
 import { VOICES_KEY, parseVoiceList, voiceMissing, type VoiceList } from './voices.js';
 import {
   TRANSCRIPT_KEY,
@@ -92,6 +108,76 @@ async function getTranscript(): Promise<Transcript> {
 async function setTranscript(next: Transcript): Promise<void> {
   transcript = next;
   await chrome.storage.session.set({ [TRANSCRIPT_KEY]: next });
+}
+
+// ---- history: each video's transcript and key frames in the extension's IndexedDB (never sent anywhere). Each
+// sentence is written when it arrives; the state needed between wake-ups is in storage.session ----
+
+const history = new HistoryStore(idbBackend);
+let historyState: HistoryState | null = null;
+let settingsCache: Settings | null = null;
+
+async function currentSettings(): Promise<Settings> {
+  settingsCache ??= await loadSettings();
+  return settingsCache;
+}
+
+async function getHistory(): Promise<HistoryState> {
+  if (historyState) return historyState;
+  historyState = parseHistoryState((await chrome.storage.session.get(HISTORY_KEY))[HISTORY_KEY]);
+  return historyState;
+}
+
+async function setHistory(patch: Partial<HistoryState>): Promise<HistoryState> {
+  const next: HistoryState = { ...(await getHistory()), ...patch };
+  historyState = next;
+  await chrome.storage.session.set({ [HISTORY_KEY]: next });
+  return next;
+}
+
+/** Tells the side view that `key` changed (`*`: all). */
+function historyChanged(key: string): void {
+  void chrome.storage.session.set({ [HISTORY_REV_KEY]: { key, n: Date.now() } }).catch(() => undefined);
+}
+
+function logHistoryError(what: string): (e: unknown) => void {
+  // no text, no link: only what failed
+  return (e) => console.warn(JSON.stringify({ history: what, error: e instanceof Error ? e.name : 'error' }));
+}
+
+/** A checked JPEG data URL (`parseFrame`) as a Blob. */
+function jpegBlob(dataUrl: string): Blob {
+  const bin = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: 'image/jpeg' });
+}
+
+/** Stores a final of the live session for the current video, stamped with the video's time (D5). */
+async function recordSentence(s: Stored, e: RelayFinal): Promise<void> {
+  if (!(await currentSettings()).remember || e.source.text.trim() === '') return;
+  const h = await getHistory();
+  if (h.sessionId === null || h.sessionId !== s.sessionId || h.page === null) return;
+  const now = Date.now();
+  const endSec = cutTime(h.time, now);
+  const seq = await history
+    .addSentence(h.page, {
+      videoSec: endSec, // until the listening wait is known
+      videoEndSec: endSec,
+      wallTime: now,
+      sourceLang: e.source.lang,
+      source: e.source.text,
+      targetLang: e.translated?.lang ?? s.targetLang,
+      translated: e.translated?.text ?? null,
+      ...(e.part ? { part: e.part } : {}),
+    })
+    .catch((err: unknown) => {
+      logHistoryError('sentence')(err);
+      return null;
+    });
+  if (seq === null) return;
+  historyChanged(h.page.key);
+  if (endSec !== null) await setHistory({ pending: addPending(h.pending, { id: e.id, key: h.page.key, seq, endSec }) });
 }
 
 async function getSession(): Promise<Stored> {
@@ -182,8 +268,9 @@ async function ensureContentScript(tabId: number): Promise<boolean> {
  */
 async function startSession(tabId: number, origin: string | null, invoked: boolean): Promise<void> {
   // A start from the side view has no URL; the tab's is visible when the tab may be captured (`activeTab`), and the
-  // origin is what lets a cross-origin navigation end the session.
-  origin ??= await chrome.tabs.get(tabId).then((t) => originOf(t.url), () => null);
+  // origin is what lets a cross-origin navigation end the session. Its link and title (for the history) stay here.
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  origin ??= originOf(tab?.url);
   const settings = await loadSettings();
   let current = await getSession();
   // A tab already being captured cannot be captured again, so a restart on the same tab stops first.
@@ -233,6 +320,8 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
   await setTranscript(emptyTranscript());
   await chrome.storage.session.set({ [TIMING_KEY]: [] });
   await chrome.storage.session.remove(VOICE_STATS_KEY);
+  // when the tab's link is not visible, nothing is stored until the content script's first `videoTime` names the page
+  await setHistory({ ...EMPTY_HISTORY_STATE, sessionId, page: nextPage(null, tab?.url, tab?.title, null, false) });
   // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
     ...IDLE,
@@ -260,6 +349,9 @@ async function stopSession(): Promise<void> {
     // the document is closed next anyway, which also releases the capture
   }
   await closeOffscreen();
+  // the page stays: it is the side view's current video
+  const h = await getHistory();
+  if (h.sessionId !== null) await setHistory({ sessionId: null, time: null, pending: [] });
   const s = await getSession();
   if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null || s.voiceFellBack) {
     await setSession({
@@ -342,6 +434,56 @@ function onMessage(
     case 'clearTranscript':
       void serial(async () => setTranscript(clearEntries(await getTranscript())));
       return;
+    case 'deleteVideo': {
+      const key = msg.key;
+      if (typeof key !== 'string' || key === '' || key.length > MAX_URL_CHARS + 20) return;
+      void history.deleteVideo(key).then(() => historyChanged(key), logHistoryError('delete'));
+      return;
+    }
+    case 'deleteAllVideos':
+      void history.deleteAll().then(() => historyChanged('*'), logHistoryError('delete'));
+      return;
+    case 'videoTime': {
+      const tabId = sender.tab?.id;
+      const t = parseVideoTime(msg);
+      if (!t) return;
+      void serial(async () => {
+        const s = await getSession();
+        if (!mayRecord(tabId, s)) return;
+        const h = await getHistory();
+        if (h.sessionId === null || h.sessionId !== s.sessionId) return;
+        // the top frame's own address: on a single-page site it follows the video being watched
+        const page = nextPage(h.page, sender.url, sender.tab?.title, t.duration, t.framesUnavailable);
+        await setHistory({ page, time: { sec: t.currentTime, durationSec: t.duration, paused: t.paused, at: Date.now() } });
+        if (page && pageChanged(h.page, page) && (await currentSettings()).remember) {
+          void history.updateVideo(page).then(() => historyChanged(page.key), logHistoryError('video'));
+        }
+      });
+      return;
+    }
+    case 'frame': {
+      const tabId = sender.tab?.id;
+      const f = parseFrame(msg);
+      if (!f) return;
+      void serial(async () => {
+        const s = await getSession();
+        if (!mayRecord(tabId, s)) return;
+        const settings = await currentSettings();
+        if (!settings.remember || !settings.keepFrames) return;
+        const h = await getHistory();
+        const now = Date.now();
+        // the content script keeps frames at least 4 s apart; a little slack for message delays
+        if (h.sessionId === null || h.sessionId !== s.sessionId || h.page === null) return;
+        if (Math.abs(now - h.lastFrameAt) < MIN_GAP_MS - 500) return;
+        await setHistory({ lastFrameAt: now });
+        const page = h.page;
+        const blob = jpegBlob(f.dataUrl);
+        void history
+          .addFrame(page, { videoSec: f.videoSec, wallTime: now, width: f.width, height: f.height, blob })
+          .then((kept) => kept && historyChanged(page.key), logHistoryError('frame'));
+      });
+      return;
+    }
     case 'getState': {
       const tabId = sender.tab?.id;
       if (tabId === undefined) return;
@@ -371,8 +513,13 @@ function onMessage(
         sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
         if (msg.event.type === 'ready') {
           await setTranscript(onReady(await getTranscript()));
+          // ids start again on a new connection
+          if ((await getHistory()).pending.length > 0) await setHistory({ pending: [] });
           if (await rememberVoices(msg.event)) await setSession({ voiceFellBack: true });
-        } else if (msg.event.type === 'final') await setTranscript(addFinal(await getTranscript(), msg.event));
+        } else if (msg.event.type === 'final') {
+          await setTranscript(addFinal(await getTranscript(), msg.event));
+          await recordSentence(s, msg.event);
+        }
         const patch = relayPatch(s, msg.event);
         if (patch) await setSession(patch);
       });
@@ -385,6 +532,15 @@ function onMessage(
         // numbers only, for the side view: storage.session is not open to content scripts, and no tab is told
         const got = await chrome.storage.session.get(TIMING_KEY);
         await chrome.storage.session.set({ [TIMING_KEY]: addTiming(parseTimings(got[TIMING_KEY]), t) });
+        // the stored sentence began `heardMs` before it was cut (D5)
+        const h = await getHistory();
+        const [p, rest] = takePending(h.pending, t.id);
+        if (!p) return;
+        await setHistory({ pending: rest });
+        if (!(await currentSettings()).remember) return;
+        void history
+          .setStart(p.key, p.seq, startFromHeard(p.endSec, t.heardMs))
+          .then(() => historyChanged(p.key), logHistoryError('start'));
       });
       return;
     case 'offscreenVoiceStats':
@@ -473,6 +629,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes[SETTINGS_KEY]) return;
   const before = mergeSettings(changes[SETTINGS_KEY].oldValue);
   const after = mergeSettings(changes[SETTINGS_KEY].newValue);
+  settingsCache = after;
   void serial(async () => {
     const s = await getSession();
     const langsChanged = after.sourceLang !== s.sourceLang || after.targetLang !== s.targetLang;
@@ -517,7 +674,8 @@ async function reset(): Promise<void> {
   await closeOffscreen();
   cached = null;
   transcript = null;
-  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY, VOICE_STATS_KEY]);
+  historyState = null;
+  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY, VOICE_STATS_KEY, HISTORY_KEY]);
   await chrome.action.setBadgeText({ text: '' });
 }
 
