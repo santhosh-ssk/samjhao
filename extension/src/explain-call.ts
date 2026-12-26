@@ -17,7 +17,14 @@ import {
 } from './explain-messages.js';
 import { LOCAL_CODES } from './messages.js';
 import { FrameQueue, Resampler } from './resample.js';
-import { StreamScheduler, TICK_MS, int16ToFloat32, parseAudioFrame, type PlayOp } from './stream-player.js';
+import {
+  EXPLAIN_SCHEDULER_CAPS,
+  StreamScheduler,
+  TICK_MS,
+  int16ToFloat32,
+  parseAudioFrame,
+  type PlayOp,
+} from './stream-player.js';
 
 /** A relay that opens the socket but sends no `ready` within this long ends the call. */
 const READY_TIMEOUT_MS = 10_000;
@@ -95,17 +102,21 @@ export class ExplainCall {
 
   constructor(private readonly o: CallOptions) {
     this.ctx = new AudioContext();
-    this.scheduler = new StreamScheduler({
-      audioNow: () => this.ctx.currentTime,
-      nowMs: () => performance.now(),
-      play: (op) => this.play(op),
-      onPlayStart: (id) => {
-        this.echo.started(id, this.says.get(id) ?? '');
-        o.board.audioStart(id);
-        this.refresh();
+    // an answer's steps are never discarded for being behind (the /live caps would drop all but the latest few)
+    this.scheduler = new StreamScheduler(
+      {
+        audioNow: () => this.ctx.currentTime,
+        nowMs: () => performance.now(),
+        play: (op) => this.play(op),
+        onPlayStart: (id) => {
+          this.echo.started(id, this.says.get(id) ?? '');
+          o.board.audioStart(id);
+          this.refresh();
+        },
+        onDiscard: (id) => this.finishStep(id),
       },
-      onDiscard: (id) => this.finishStep(id),
-    });
+      EXPLAIN_SCHEDULER_CAPS,
+    );
     o.ui.status('connecting');
     this.ws = new WebSocket(explainUrl(o.relayUrl, o.lang, o.speaker));
     this.ws.binaryType = 'arraybuffer';
