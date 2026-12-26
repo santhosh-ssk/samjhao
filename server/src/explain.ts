@@ -37,7 +37,10 @@ export const DEFAULT_EXPLAIN_TIMERS: ExplainTimers = {
   ttsIdleTimeoutMs: 8_000,
 };
 
-export type ChatFn = (messages: readonly ChatMessage[], opts: ChatOptions) => Promise<{ usage: ChatUsage | null }>;
+export type ChatFn = (
+  messages: readonly ChatMessage[],
+  opts: ChatOptions,
+) => Promise<{ usage: ChatUsage | null; finishReason?: string | null }>;
 
 export interface ExplainDeps {
   config: Config;
@@ -470,8 +473,10 @@ export class ExplainCall {
     const messages = buildConversation(this.params.lang, this.context, this.history, turn.user);
     const parser = new StepParser();
     turn.sentAt = this.nowMs();
+    /** The answer was cut at `max_tokens`: its unfinished last line is never spoken as plain text. */
+    let truncated = false;
     try {
-      await this.chatFn(messages, {
+      const res = await this.chatFn(messages, {
         signal: turn.ctl.signal,
         onAttempt: (chars) => {
           // input metered when the request is sent, as an estimate; topped up from the usage chunk
@@ -506,6 +511,7 @@ export class ExplainCall {
         firstByteTimeoutMs: this.timers.chatFirstByteMs,
         totalTimeoutMs: this.timers.chatTotalMs,
       });
+      truncated = res.finishReason === 'length';
     } catch (err) {
       if (turn.cancelled || this.shuttingDown) return;
       if (!turn.capped) {
@@ -516,7 +522,7 @@ export class ExplainCall {
       }
     }
     if (turn.cancelled || this.shuttingDown) return;
-    if (turn.reason === 'done') for (const step of parser.end()) this.emitStep(turn, step);
+    if (turn.reason === 'done') for (const step of parser.end(truncated)) this.emitStep(turn, step);
     turn.chatDone = true;
     this.maybeFinish(turn);
   }

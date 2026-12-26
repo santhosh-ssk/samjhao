@@ -69,6 +69,23 @@ test('chat: documented body and key header; content in order across split lines;
   f.close();
 });
 
+test('chat: finish_reason is read (length: cut at max_tokens); none gives null', async () => {
+  const f = await fakeChat([
+    (_req, res) => {
+      res.writeHead(200);
+      res.end(`${delta('{"say":"cut')}${sse({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}data: [DONE]\n\n`);
+    },
+    (_req, res) => {
+      res.writeHead(200);
+      res.end(`${delta('{"say":"ok"}')}data: [DONE]\n\n`);
+    },
+  ]);
+  const opts = { signal: new AbortController().signal, onContent: () => {} };
+  assert.equal((await chatStream(cfg(f.url), msgs, opts)).finishReason, 'length');
+  assert.equal((await chatStream(cfg(f.url), msgs, opts)).finishReason, null);
+  f.close();
+});
+
 test('chat: reasoning_effort is sent only when set', async () => {
   const ok: Handler = (_req, res) => {
     res.writeHead(200);

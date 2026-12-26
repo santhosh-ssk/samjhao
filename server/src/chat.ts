@@ -12,6 +12,12 @@ export interface ChatUsage {
   completionTokens: number;
 }
 
+export interface ChatResult {
+  usage: ChatUsage | null;
+  /** The answer's last `finish_reason` (`length`: cut at `max_tokens`), null when none came. */
+  finishReason: string | null;
+}
+
 export interface ChatOptions {
   /** Aborted by the caller (interrupt, client gone): the promise rejects with code `aborted`. */
   signal: AbortSignal;
@@ -70,7 +76,7 @@ export async function chatStream(
   config: Config,
   messages: readonly ChatMessage[],
   opts: ChatOptions,
-): Promise<{ usage: ChatUsage | null }> {
+): Promise<ChatResult> {
   const timers = opts.timers ?? realTimers;
   if (opts.signal.aborted) throw new ChatError('aborted');
   const body = JSON.stringify(chatBody(config, messages));
@@ -112,7 +118,7 @@ async function attemptOnce(
   timers: TimerApi,
   markTimeout: () => void,
   markContent: () => void,
-): Promise<{ usage: ChatUsage | null }> {
+): Promise<ChatResult> {
   let firstByte: unknown = timers.set(() => {
     markTimeout();
     ctl.abort();
@@ -143,6 +149,7 @@ async function attemptOnce(
     const decoder = new TextDecoder();
     let pending = '';
     let usage: ChatUsage | null = null;
+    let finishReason: string | null = null;
     let done = false;
     const onLine = (raw: string): void => {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
@@ -160,8 +167,13 @@ async function attemptOnce(
       }
       if (typeof msg !== 'object' || msg === null) return;
       const m = msg as { choices?: unknown; usage?: unknown };
-      const choice = Array.isArray(m.choices) ? (m.choices[0] as { delta?: unknown } | undefined) : undefined;
+      const choice = Array.isArray(m.choices)
+        ? (m.choices[0] as { delta?: unknown; finish_reason?: unknown } | undefined)
+        : undefined;
       const delta = choice && typeof choice.delta === 'object' && choice.delta !== null ? (choice.delta as Record<string, unknown>) : null;
+      if (choice && typeof choice.finish_reason === 'string' && /^[a-z_]{1,40}$/.test(choice.finish_reason)) {
+        finishReason = choice.finish_reason;
+      }
       if (delta) {
         if (typeof delta['reasoning_content'] === 'string' && delta['reasoning_content'] !== '') {
           opts.onReasoning?.(delta['reasoning_content'].length);
@@ -203,7 +215,7 @@ async function attemptOnce(
       throw new ChatError('network');
     }
     if (done) await res.body.cancel().catch(() => undefined);
-    return { usage };
+    return { usage, finishReason };
   } finally {
     clearFirst();
   }

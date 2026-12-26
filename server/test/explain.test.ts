@@ -489,6 +489,37 @@ test('explain: a microphone frame past the user allowance ends the call with quo
   await r.close();
 });
 
+test('explain: an answer cut at max_tokens (finish_reason length) does not speak its unfinished last line', async () => {
+  const chat: NonNullable<ExplainDeps['chat']> = async (_m, o) => {
+    o.onAttempt?.(30);
+    o.onContent('{"say":"Pehla kadam."}\n{"say":"Doosra kadam.","draw":[{"t":"text","x":4');
+    o.onContent('0,"y":');
+    return { usage: null, finishReason: 'length' };
+  };
+  const r = await rig([], { explain: { chat } });
+  const c = await start(r, 'lang=gu-IN');
+  c.send({ type: 'begin' });
+  await c.waitFor((m) => m['type'] === 'turn_end');
+  // the cut line gives its complete say without the drawing; its raw text is never a step
+  assert.deepEqual(
+    c.events.filter((e) => e['type'] === 'step').map((e) => [e['say'], e['draws']]),
+    [['Pehla kadam.', []], ['Doosra kadam.', []]],
+  );
+  assert.equal(c.events.find((e) => e['type'] === 'turn_end')?.['reason'], 'done');
+
+  const plainCut: NonNullable<ExplainDeps['chat']> = async (_m, o) => {
+    o.onContent('{"say":"Pehla kadam."}\nAur phir paani');
+    return { usage: null, finishReason: 'length' };
+  };
+  const r2 = await rig([], { explain: { chat: plainCut } });
+  const c2 = await start(r2, 'lang=gu-IN');
+  c2.send({ type: 'begin' });
+  await c2.waitFor((m) => m['type'] === 'turn_end');
+  assert.deepEqual(c2.events.filter((e) => e['type'] === 'step').map((e) => e['say']), ['Pehla kadam.']);
+  await r.close();
+  await r2.close();
+});
+
 test('explain: a failed speech request sends audio_end with an error and the answer goes on', async () => {
   const tts: TtsHandler = (res, _body, n) => {
     if (n <= 2) {

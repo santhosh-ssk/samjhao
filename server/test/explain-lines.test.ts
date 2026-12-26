@@ -22,11 +22,99 @@ test('lines: an invalid JSON line is spoken without drawing, markup stripped; em
     { say: 'Here is the idea .', draws: [] },
     { say: 'ok', draws: [] },
   ]);
-  assert.equal(parseLine('{"say":"","draw":[]}'), null);
-  assert.deepEqual(parseLine('{"draw":[{"t":"clear"}]}'), { say: '', draws: [{ t: 'clear' }] });
-  assert.deepEqual(parseLine('"just a string"'), { say: 'just a string', draws: [] });
-  assert.deepEqual(parseLine('{"say":"broken",'), { say: '{"say":"broken",', draws: [] });
+  assert.deepEqual(parseLine('{"say":"","draw":[]}'), []);
+  assert.deepEqual(parseLine('{"draw":[{"t":"clear"}]}'), [{ say: '', draws: [{ t: 'clear' }] }]);
+  assert.deepEqual(parseLine('"just a string"'), [{ say: 'just a string', draws: [] }]);
+  assert.deepEqual(parseLine('{"say":"broken",'), [{ say: 'broken', draws: [] }], 'JSON-looking: never spoken verbatim');
   assert.equal(stripMarkup('- # Title `code`'), 'Title code');
+});
+
+// ---- round 2 (F2): truncated or misformatted JSON is never spoken aloud ----
+
+test('lines: a JSON-looking line that does not parse gives only its complete say, without drawings; else nothing', () => {
+  // cut in the middle of `draw`: the say is complete, the drawing is lost
+  const cut = '{"say":"Paani garam hota hai.","draw":[{"t":"text","x":40,"y":4';
+  assert.deepEqual(parseLine(cut), [{ say: 'Paani garam hota hai.', draws: [] }]);
+  // escapes in the recovered string are decoded
+  assert.deepEqual(parseLine('{"say":"a \\"quoted\\" word","draw":[{'), [{ say: 'a "quoted" word', draws: [] }]);
+  // the say itself is cut: nothing is spoken
+  assert.deepEqual(parseLine('{"say":"Paani garam ho'), []);
+  assert.deepEqual(parseLine('{"draw":[{"t":"text","x":4'), []);
+  assert.deepEqual(parseLine('[{"t":"line","x1":0'), []);
+  // contains "say" without starting with a brace
+  assert.deepEqual(parseLine('Step 1: "say": "Upar uthta hai", "draw": ['), [{ say: 'Upar uthta hai', draws: [] }]);
+  assert.deepEqual(parseLine('"say": "unclosed'), []);
+  // text that does not look like JSON is still spoken
+  assert.deepEqual(parseLine('Water rises, then it cools.'), [{ say: 'Water rises, then it cools.', draws: [] }]);
+  assert.deepEqual(parseLine('42'), [{ say: '42', draws: [] }]);
+});
+
+test('lines: an array of step objects is those steps in order; lone brackets, braces and commas are skipped', () => {
+  assert.deepEqual(parseLine('[{"say":"one"},{"say":"two","draw":[{"t":"clear"}]},7]'), [
+    { say: 'one', draws: [] },
+    { say: 'two', draws: [{ t: 'clear' }] },
+  ]);
+  for (const lone of ['{', '}', '[', ']', ',', '},', '],']) assert.deepEqual(parseLine(lone), [], lone);
+  // one object per line inside an array: the brackets and trailing commas are dropped, the steps kept
+  const p = new StepParser();
+  const out = p.push('[\n{"say":"one"},\n,\n{"say":"two"}\n]\n');
+  assert.deepEqual(out, [
+    { say: 'one', draws: [] },
+    { say: 'two', draws: [] },
+  ]);
+  assert.deepEqual(p.end(), []);
+});
+
+test('lines: pretty-printed objects are joined while their braces are open and parsed whole', () => {
+  const p = new StepParser();
+  const pretty = JSON.stringify({ say: 'Upar thanda hota hai.', draw: [{ t: 'circle', cx: 10, cy: 10, r: 5 }] }, null, 2);
+  assert.ok(pretty.split('\n').length > 5);
+  const out = p.push(`${pretty}\n`);
+  assert.deepEqual(out, [{ say: 'Upar thanda hota hai.', draws: [{ t: 'circle', color: 'white', sw: 3, cx: 10, cy: 10, r: 5 }] }]);
+  // pretty-printed array of objects, streamed in small pieces
+  const q = new StepParser();
+  const text = `${JSON.stringify([{ say: 'a' }, { say: 'b', draw: [{ t: 'clear' }] }], null, 2)}\n`;
+  const got = [];
+  for (let i = 0; i < text.length; i += 3) got.push(...q.push(text.slice(i, i + 3)));
+  got.push(...q.end());
+  assert.deepEqual(got, [
+    { say: 'a', draws: [] },
+    { say: 'b', draws: [{ t: 'clear' }] },
+  ]);
+});
+
+test('lines: joined lines that never balance get the salvage rule, never verbatim speech', () => {
+  // the object never closes before the answer ends
+  const p = new StepParser();
+  assert.deepEqual(p.push('{\n  "say": "Bhaap banti hai.",\n  "draw": [\n    {"t": "text", "x": 4'), []);
+  assert.deepEqual(p.end(), [{ say: 'Bhaap banti hai.', draws: [] }]);
+  // over 2,000 characters without balancing: given up, and neither it nor its remaining key lines are spoken
+  const q = new StepParser();
+  const out = q.push(`{\n${'"k": 1,\n'.repeat(300)}}\n`);
+  assert.deepEqual(out, []);
+  assert.deepEqual(q.push('After it.\n'), [{ say: 'After it.', draws: [] }], 'plain text after the given-up object is spoken');
+  // a whole step on its own line ends an object that never closed
+  const r = new StepParser();
+  assert.deepEqual(r.push('{"say":"first","draw":[\n{"say":"second"}\n'), [
+    { say: 'first', draws: [] },
+    { say: 'second', draws: [] },
+  ]);
+});
+
+test('lines: an answer cut at its token limit does not speak its unfinished last line', () => {
+  const p = new StepParser();
+  assert.deepEqual(p.push('{"say":"one"}\nThe water rises and th'), [{ say: 'one', draws: [] }]);
+  assert.deepEqual(p.end(true), [], 'plain unfinished text is dropped');
+  const q = new StepParser();
+  q.push('{"say":"one"}\n{"say":"Two is complete.","draw":[{"t":"te');
+  assert.deepEqual(q.end(true), [{ say: 'Two is complete.', draws: [] }], 'a complete say is recovered, never the raw line');
+  const r = new StepParser();
+  r.push('{"say":"one"}\n{"say":"cut in the mid');
+  assert.deepEqual(r.end(true), []);
+  // the same plain last line without truncation is spoken (the model finished it)
+  const s = new StepParser();
+  s.push('The end.');
+  assert.deepEqual(s.end(), [{ say: 'The end.', draws: [] }]);
 });
 
 test('lines: at most 12 steps per answer', () => {
@@ -42,10 +130,10 @@ test('lines: at most 12 steps per answer', () => {
 
 test('lines: say is cut to 220 characters at a word boundary', () => {
   const long = 'word '.repeat(100);
-  const s = parseLine(JSON.stringify({ say: long }));
+  const [s] = parseLine(JSON.stringify({ say: long }));
   assert.ok(s && s.say.length <= MAX_SAY && s.say.length > 200);
   assert.ok(s && s.say.endsWith('word'));
-  const plain = parseLine('x'.repeat(500));
+  const [plain] = parseLine('x'.repeat(500));
   assert.equal(plain?.say.length, MAX_SAY);
 });
 
