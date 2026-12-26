@@ -290,6 +290,8 @@ export interface VideoControlReply {
   /** The tab's stored-video key, null when not known or in an incognito tab. */
   key: string | null;
   incognito: boolean;
+  /** The session's transcript lines belong to this tab and the video it shows now, so they may be the context. */
+  sessionLines: boolean;
 }
 
 /** The content script's answer to `videoControl`. */

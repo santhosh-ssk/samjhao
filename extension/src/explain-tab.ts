@@ -127,7 +127,8 @@ export function initExplainTab(deps: ExplainTabDeps): ExplainTab {
           : deps.reader.getSentences(key, Math.max(0, t - CONTEXT_BEFORE_SEC), t + CONTEXT_AFTER_SEC)
         ).catch(() => null);
       }
-      const context = buildContext(t, stored, deps.transcript().entries);
+      // the session's lines only when the service worker says they are this tab's current video's
+      const context = buildContext(t, stored, reply?.sessionLines === true ? deps.transcript().entries : []);
       if (!context) {
         for (const tr of mic?.getTracks() ?? []) tr.stop();
         // the video goes on as it was

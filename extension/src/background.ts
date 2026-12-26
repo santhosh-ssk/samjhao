@@ -19,6 +19,7 @@ import {
   takePending,
   type HistoryState,
 } from './history-state.js';
+import { contextSource } from './explain-source.js';
 import { HistoryStore, startFromHeard } from './history.js';
 import { idbBackend } from './history-idb.js';
 import {
@@ -38,7 +39,7 @@ import {
   type ToOffscreen,
 } from './messages.js';
 import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings, type Settings } from './settings.js';
-import { MAX_URL_CHARS, videoKeyOf } from './video-key.js';
+import { MAX_URL_CHARS } from './video-key.js';
 import { VOICES_KEY, parseVoiceList, voiceMissing, type VoiceList } from './voices.js';
 import {
   TRANSCRIPT_KEY,
@@ -66,15 +67,17 @@ const PING_MS = 1_000;
 const MIN_REPORT_MS = 200;
 
 /**
- * The stored session also remembers the page origin, so a cross-origin navigation can end it, and the session id the
- * offscreen document echoes in every message. Neither is sent to a tab.
+ * The stored session also remembers the page origin, so a cross-origin navigation can end it, the session id the
+ * offscreen document echoes in every message, and the tab its transcript lines were heard in (`tabId` may name
+ * another tab after a failed start there). None of them is sent to a tab.
  */
 interface Stored extends Session {
   origin: string | null;
   sessionId: string | null;
+  linesTabId: number | null;
 }
 
-const IDLE: Stored = { ...IDLE_SESSION, origin: null, sessionId: null };
+const IDLE: Stored = { ...IDLE_SESSION, origin: null, sessionId: null, linesTabId: null };
 
 let cached: Stored | null = null;
 let chain: Promise<unknown> = Promise.resolve();
@@ -368,6 +371,7 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
     targetLang: settings.targetLang,
     origin,
     sessionId,
+    linesTabId: tabId, // the transcript was emptied above: its lines are this tab's from now on
     voiceRequested: settings.audioMode === 'translated',
   });
   try {
@@ -630,8 +634,9 @@ function onMessage(
 }
 
 /**
- * Explain: tells the tab's content script to pause or play its video, and answers with the video time and the tab's
- * stored-video key (none for an incognito tab, which follows the history rule: session transcript only).
+ * Explain: tells the tab's content script to pause or play its video, and answers with the video time, the tab's
+ * stored-video key (none for an incognito tab, which follows the history rule: session transcript only) and whether
+ * the session's transcript lines belong to this tab's current video (`contextSource`).
  */
 async function videoControl(tabId: number, action: VideoAction): Promise<VideoControlReply> {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -643,14 +648,17 @@ async function videoControl(tabId: number, action: VideoAction): Promise<VideoCo
   const timeout = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), PING_MS)));
   const video = parseContentVideoReply(await Promise.race([answer, timeout]));
   clearTimeout(timer);
-  let key: string | null = null;
-  if (!incognito) {
-    const s = await getSession();
-    const h = await getHistory();
-    // the live (or last) session's tab knows its video even when the tab's link is not visible to the extension
-    key = s.tabId === tabId && h.page !== null ? h.page.key : (videoKeyOf(tab?.url)?.key ?? null);
-  }
-  return { ...video, key, incognito };
+  const s = await getSession();
+  const h = await getHistory();
+  // the tab asked about now: the session's video only while live there or while the tab's link still names it
+  const { key, sessionLines } = contextSource({
+    tabId,
+    tabUrl: tab?.url,
+    incognito,
+    session: { tabId: s.tabId, active: isActive(s), linesTabId: s.linesTabId },
+    sessionKey: h.incognito ? null : (h.page?.key ?? null),
+  });
+  return { ...video, key, incognito, sessionLines };
 }
 
 /**

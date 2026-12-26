@@ -5,6 +5,7 @@ import { validateDraw, type DrawCommand } from '../src/draw.js';
 import { ECHO_WINDOW_MS, EchoGuard, isUserSpeech, words } from '../src/echo.js';
 import { CONTEXT_MAX_SENTENCES, NO_CONTEXT_TEXT, buildContext, capLatest } from '../src/explain-context.js';
 import { askMessage, contextMessage, endedText, explainUrl, parseExplainEvent } from '../src/explain-messages.js';
+import { contextSource, type SourceInput } from '../src/explain-source.js';
 import { acceptMessage } from '../src/guard.js';
 import type { SentenceRow } from '../src/history.js';
 import { parseContentVideoReply } from '../src/messages.js';
@@ -235,6 +236,66 @@ test('context: falls back to the session transcript, then to nothing; the latest
   assert.equal(kept[kept.length - 1]?.text, 's299');
   const big = capLatest(Array.from({ length: 10 }, (_, i) => ({ sec: i, text: 'x'.repeat(1000) })), 3500);
   assert.deepEqual(big.map((x) => x.sec), [7, 8, 9]);
+});
+
+// ---- which transcript, for the tab asked about now (round 2, F4) ----
+
+const VID_A = 'https://www.youtube.com/watch?v=AAAAAAAAAAA';
+const VID_B = 'https://www.youtube.com/watch?v=BBBBBBBBBBB';
+const src = (
+  over: Partial<Omit<SourceInput, 'session'>> & { session?: Partial<SourceInput['session']> },
+): ReturnType<typeof contextSource> =>
+  contextSource({
+    tabId: 1,
+    tabUrl: VID_A,
+    incognito: false,
+    sessionKey: 'youtube:AAAAAAAAAAA',
+    ...over,
+    session: { tabId: 1, active: true, linesTabId: 1, ...over.session },
+  });
+
+test('source: live on the tab asked about: its stored key and its lines, even when the link is not visible', () => {
+  assert.deepEqual(src({}), { key: 'youtube:AAAAAAAAAAA', sessionLines: true });
+  assert.deepEqual(src({ tabUrl: undefined }), { key: 'youtube:AAAAAAAAAAA', sessionLines: true });
+});
+
+test('source: after a stop, another video in the same tab gets nothing of the old one', () => {
+  const stopped = { active: false };
+  assert.deepEqual(src({ session: stopped, tabUrl: VID_B }), { key: 'youtube:BBBBBBBBBBB', sessionLines: false });
+  assert.deepEqual(src({ session: stopped, tabUrl: undefined }), { key: null, sessionLines: false }, 'link not visible: nothing');
+  // the same video after the stop (the link still gives the key): both
+  assert.deepEqual(src({ session: stopped, tabUrl: `${VID_A}&t=42s` }), { key: 'youtube:AAAAAAAAAAA', sessionLines: true });
+  // with Remember off the session has no key: its lines cannot be tied to the video once stopped
+  assert.deepEqual(src({ session: stopped, sessionKey: null }), { key: 'youtube:AAAAAAAAAAA', sessionLines: false });
+});
+
+test('source: a request from tab B while the session belongs to tab A gives nothing of A', () => {
+  const onA = { tabId: 1, active: true, linesTabId: 1 };
+  assert.deepEqual(src({ tabId: 2, tabUrl: undefined, session: onA }), { key: null, sessionLines: false });
+  // tab B showing the very same video: its own stored history by its link, never A's transcript lines
+  assert.deepEqual(src({ tabId: 2, tabUrl: VID_A, session: onA }), { key: 'youtube:AAAAAAAAAAA', sessionLines: false });
+  // a failed start on B moved the session's tab to B, but the lines were heard in A
+  assert.deepEqual(src({ tabId: 2, tabUrl: undefined, session: { tabId: 2, active: false, linesTabId: 1 } }), {
+    key: null,
+    sessionLines: false,
+  });
+});
+
+test('source: incognito session lines only for their own tab, and never a stored key', () => {
+  const inc = { incognito: true, sessionKey: null, tabUrl: VID_A };
+  assert.deepEqual(src({ ...inc, session: { tabId: 5, active: true, linesTabId: 5 }, tabId: 5 }), { key: null, sessionLines: true });
+  assert.deepEqual(src({ ...inc, session: { tabId: 5, active: true, linesTabId: 5 }, tabId: 6 }), { key: null, sessionLines: false });
+  assert.deepEqual(src({ tabId: 6, session: { tabId: 5, active: true, linesTabId: 5 }, sessionKey: null }), {
+    key: 'youtube:AAAAAAAAAAA',
+    sessionLines: false,
+  });
+  // once stopped, an incognito session's lines cannot be tied to the video any more
+  assert.deepEqual(src({ ...inc, session: { tabId: 5, active: false, linesTabId: 5 }, tabId: 5 }), { key: null, sessionLines: false });
+});
+
+test('source: with nothing that qualifies the context is null (Start stays disabled with the usual line)', () => {
+  const s = src({ tabId: 2, tabUrl: undefined });
+  assert.equal(buildContext(75, null, s.sessionLines ? [entry(1, 'line of tab 1')] : []), null);
 });
 
 // ---- relay messages (D4) ----
