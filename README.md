@@ -246,9 +246,10 @@ Relay to client:
 | `{"type":"turn_start","turn"}` | an answer begins; `turn` counts the `begin` and `ask` messages the relay received (1, 2, …, one cancelled before it started included), so the client can tell which request it answers |
 | `{"type":"step","turn","id","say","draws","estMs"}` | one line of the answer: `say` (at most 220 characters) and 0 to 4 checked drawing commands; `id` rises across the call; `estMs` = characters ÷ `TTS_CHARS_PER_SEC` × 1000 |
 | `{"type":"audio_start","id","sampleRate"}`, binary frames, `{"type":"audio_end","id"[,"error"]}` | the step's speech, framed as on `/live` (4-byte big-endian step id + PCM16LE); `error` is `tts_failed` and the call goes on |
-| `{"type":"turn_end","turn","reason"}` | `done` (the chat ended and all the turn's speech requests are over), `interrupted`, `error` (chat failed or timed out) or `limit` |
+| `{"type":"turn_end","turn","reason"}` | `done` (the chat ended and all the turn's speech requests are over), `interrupted`, `error` (chat failed or timed out, an `error` object came inside a 200 chat stream, or the answer gave no step at all) or `limit` |
 | `{"type":"usage","usedSeconds","remainingSeconds","sessionInr"}` | every 30 s and at the end |
-| `{"type":"error","code"}` | then the socket closes |
+| `{"type":"error","code":"mic_unavailable"}` | sent once when speech-to-text has been opened 5 times in the call and will not be opened again; the call stays open and questions are typed |
+| `{"type":"error","code"}` | any other code: then the socket closes |
 
 The relay never starts a turn from speech on its own: it forwards `heard`, and the client sends `ask` or `stop`. A new
 `ask` or `begin` while an answer runs interrupts it first. An interrupt aborts the chat request and every speech
@@ -264,9 +265,15 @@ with the lines that were sent) is kept per call and trimmed from the oldest turn
 
 What the model writes (`server/src/explain-prompt.ts` teaches it with two short examples): one JSON object per line,
 `{"say":"...","draw":[...]}`. Each line is parsed as soon as its newline arrives (a line may be split across chunks),
-so the first step is spoken while the rest is still being written. A line that is not valid JSON is spoken as it is,
-without drawing (code fences and markup stripped); empty lines are skipped; at most 12 steps per answer (the request is
-then aborted, so nothing more is paid for).
+so the first step is spoken while the rest is still being written. Text that looks like JSON (it starts with `{`, `[`
+or a `"key":`, or contains `"say"` or `"draw"`) is never spoken as it is: a line that parses to an array of step
+objects is those steps in order; a lone `{`, `}`, `[`, `]` or `,` is skipped (one trailing comma is ignored); a line
+that does not parse alone while its braces are open is joined with the following lines (up to 2,000 characters) and
+the joined text parsed, so pretty-printed objects work; JSON-looking text that never parses gives only its `say` when
+that string is complete (a closed JSON string after `"say":`), without drawings, else nothing. Only text that does not
+look like JSON at all is spoken, without drawing (code fences and markup stripped). When the chat's `finish_reason` is
+`length` (cut at `max_tokens`), an unfinished last line that does not look like JSON is dropped. Empty lines are
+skipped; at most 12 steps per answer (the request is then aborted, so nothing more is paid for).
 
 Drawing commands (board 480 × 540, origin top-left), each `{t, id?, color?, sw?}`: `line`, `arrow` `{x1,y1,x2,y2}`,
 `rect {x,y,w,h}`, `circle {cx,cy,r}`, `ellipse {cx,cy,rx,ry}`, `path {d}`, `text {x,y,text,size?}`,
@@ -274,7 +281,9 @@ Drawing commands (board 480 × 540, origin top-left), each `{t, id?, color?, sw?
 24 (else the command is dropped). `color`: `white` (default), `yellow`, `blue`, `green`, `red`, `orange`; `sw` 1 to 8
 (default 3); `size` 12 to 40 (default 20). Numbers must be finite and are clamped to the board; text and labels are cut
 to 60 characters; `path.d` is at most 600 characters of `M L H V C S Q T A Z` (either case), digits, `.`, `-`, `,` and
-spaces, starting with a move. Only the first 4 entries of a step are looked at, and a command that fails is dropped
+spaces, starting with a move. Its numbers are clamped too: a path of absolute commands (no arcs) is written again with
+every x clamped to 0…480 and every y to 0…540 (a command with the wrong count of numbers drops the path); a path using
+relative commands or arcs is kept as written only when every number is within −540…540, else dropped. Only the first 4 entries of a step are looked at, and a command that fails is dropped
 while the rest of the step is kept. The same rule (`server/src/draw.ts`, copied as `extension/src/draw.ts`; a test
 checks the two files are equal) runs on the relay before `step` is sent and again in the extension before anything is
 drawn.
@@ -304,12 +313,14 @@ Metering and limits (no Sarvam call without its metering):
   `EXPLAIN_MAX_MINUTES`, `MAX_CONCURRENT` and the overall budgets. A per-user rupee cap is a later decision.
 
 Logs carry counts and timings only, never audio, transcript, question or answer text, or the key: `explain_start`
-(user, lang, voice, persona position), `explain_turn` (turn, steps, reason), `chat_failed` (error kind and status),
-`tts_failed`, and `explain_end` with turns, steps, audio seconds, speech characters, input and output tokens, rupees,
+(user, lang, voice, persona position), `explain_turn` (turn, steps, reason), `chat_failed` (error kind, `upstream` for
+an `error` object inside a 200 stream, and status), `stt_unavailable` (the open cap was reached), `tts_failed`, and
+`explain_end` with turns, steps, audio seconds, speech characters, input and output tokens, rupees,
 the first-step delay (`firstStepP50Ms`, `firstStepP95Ms`: request sent to first step parsed), dropped frames, chat
 errors, failed speech and 429 answers.
 
-Error codes added by `/explain`: `explain_unavailable`, `bad_lang`, `limit`.
+Error codes added by `/explain`: `explain_unavailable`, `bad_lang`, `limit`, and `mic_unavailable` (the only one that
+leaves the call open).
 
 ## Extension
 
@@ -371,11 +382,16 @@ gain control). If that fails, Chrome may simply not have shown the prompt in a s
 `mic.html` opens once with an "Allow microphone" button, and you press Start again; if there is still no microphone,
 the call runs without it and a text box under the board sends your questions. Then the service worker tells the tab's
 content script to **pause the video** (`videoControl`; the content script acts only on messages from the extension
-itself, and only the side view may ask) and answers with the video time and the tab's stored-video key. The context is
-that video's stored sentences from 120 s before to 5 s after the pause (spoken-language text, through
-`history-read.ts`), else the current session's transcript lines, the latest kept (200 sentences, 6,000 characters). An
-incognito tab uses the session's lines only. With neither, Start stays disabled with "Play the video with Samjhao on
-first, then pause and ask." The call then opens its own WebSocket to the relay URL from Settings (`/explain` with the
+itself, and only the side view may ask) and answers for the tab asked about now (`explain-source.ts`): the stored-video
+key of the live session only while it is live on that tab, otherwise the key of the tab's current link; and whether
+the session's transcript lines may be used, which needs them to have been heard in that tab and the tab to still show
+their video (live there, or its link still giving the session's key). The context is that video's stored sentences
+from 120 s before to 5 s after the pause (spoken-language text, through `history-read.ts`), else those session lines,
+the latest kept (200 sentences, 6,000 characters). An incognito tab uses the session's lines only, and only while the
+session is live on it. With neither, Start stays disabled with "Play the video with Samjhao on first, then pause and
+ask." Leaving the Explain tab or closing the side view while Start is still waiting (for the microphone prompt or the
+service worker) cancels it: the microphone is released, the video is not paused (or is played again if this start
+paused it) and the status stays at Ready. The call then opens its own WebSocket to the relay URL from Settings (`/explain` with the
 "Subtitles in" language and the chosen voice), sends the context and `begin`, and the agent starts explaining.
 
 What is sent to the relay during a call: microphone audio (only while the call runs and the microphone is not muted),
@@ -388,13 +404,19 @@ heard text counts as you only if, lower-cased and without punctuation, at least 
 of the steps spoken in the last 8 seconds. While the agent speaks, such a text (partial or final) stops the playback at
 once and sends `stop` (unless "Interrupt by speaking" is off); a final one of at least 2 words is sent as your
 question. Stop always works. Closing the side view, leaving the Explain tab, End or **Back to video** ends the call;
-Back to video also plays the video again.
+Back to video also plays the video again. If the relay answers `mic_unavailable`, the microphone is released, the
+text box appears and the status reads "I can't hear the microphone any more — type your question."; the call goes on.
+
+The agent's voice uses the stream scheduler of the translated voice with larger caps (12 waiting, 240 s held), so no
+step of an answer is dropped however far the speech runs ahead; `/live` keeps its caps (3 waiting, 60 s held).
 
 The board (`board.ts`, drawn from the pure `board-plan.ts`) is an SVG, `viewBox="0 0 480 540"`, the side view's width,
 dark green-black, with a chalk look (round caps and joins, a light `feTurbulence` + `feDisplacementMap` roughness and
 the hand-writing font stack `"Caveat", "Segoe Print", "Comic Sans MS", cursive`; no font is bundled). Elements are made
 with `createElementNS` and `setAttribute` / `textContent` only: nothing from the relay reaches `innerHTML`, an event
-attribute, `href` or `style` text. A step's drawings start when its audio starts playing (at once without voice, each
+attribute, `href` or `style` text. A step's drawings and caption start when its audio actually starts playing (its
+first chunk's time on the audio clock, not when it is scheduled up to 2 s ahead; the step before is completed at that
+same moment; `step-starts.ts`) (at once without voice, each
 step then shown for its `estMs`) and are revealed one after another across `min(estMs, the audio's real length once
 known)`: shapes by stroke dash offset, text letter by letter; when the audio ends early, the step is completed.
 `highlight` pulses the element with that id for 1.2 s, `erase` fades it out, `clear` wipes the board, and drawing an id

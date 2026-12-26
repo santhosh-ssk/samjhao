@@ -206,6 +206,19 @@ Added:
     `bad_lang`, `bad_speaker`, bad and oversize messages, voice off, first-byte and total timeouts, clean logs);
     extension pure logic (validator, board plan, echo rule, context builder, message parser, `videoControl` guard).
     Not yet tried against Sarvam or in a browser.
+- Story explain, round 2 (2026-12-26), fixes from the independent review (no new dependency or permission; `/live`
+  behaviour and tests unchanged):
+  - The stream scheduler's caps are constructor options (defaults 3 waiting / 60 s held, as before); the Explain call
+    passes 12 / 240 s, so an 8-step answer no longer plays only steps 1, 6, 7, 8.
+  - Truncated or misformatted JSON is never spoken: `finish_reason` `length` is read, JSON-looking lines give only a
+    complete `say`, arrays of steps and pretty-printed objects are parsed, lone brackets are skipped.
+  - The Explain context describes the tab asked about now (`explain-source.ts`): no old transcript after a stop and
+    another video, none of another tab's or an incognito session's lines.
+  - Leaving the Explain tab while Start waits cancels it (microphone released, video left as it was).
+  - Board and caption start when the step's audio really plays (`step-starts.ts`), not up to 2 s early.
+  - `mic_unavailable` (once, at the speech-to-text open cap; the client shows the text box), an `error` inside a 200
+    chat stream and a zero-step answer end with `error`.
+  - `path.d` numbers are clamped to the board in both copies of the drawing rule.
 
 Next:
 - Load the Explain build on the host: microphone prompt in the side view and `mic.html`, pause and play on YouTube, the
