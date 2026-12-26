@@ -208,8 +208,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (area === 'session' && changes[HISTORY_KEY]) {
     // follows the video being watched; a video picked with "View" stays until another one is watched
-    const key = parseHistoryState(changes[HISTORY_KEY].newValue).page?.key ?? null;
-    if (key !== null && key !== currentKey) {
+    const h = parseHistoryState(changes[HISTORY_KEY].newValue);
+    const key = h.page?.key ?? null;
+    if (h.sessionId !== null && h.incognito && !viewedByChoice && viewedKey !== null) {
+      // a session in an incognito tab is not remembered: its list is shown, as with "Remember" off
+      currentKey = null;
+      viewedKey = null;
+      refreshTranscript();
+    } else if (key !== null && key !== currentKey) {
       currentKey = key;
       viewKey(key, false);
     }
