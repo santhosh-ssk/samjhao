@@ -6,16 +6,36 @@ import {
   LOCAL_CODES,
   SESSION_KEY,
   isMessageTo,
-  type RelayEvent,
+  type ForwardedRelayEvent,
   type Session,
   type StateReply,
   type ToBackground,
   type ToContent,
   type ToOffscreen,
 } from './messages.js';
-import { SETTINGS_KEY, loadSettings, mergeSettings } from './settings.js';
+import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings } from './settings.js';
+import { VOICES_KEY, parseVoiceList, voiceMissing, type VoiceList } from './voices.js';
+import {
+  TRANSCRIPT_KEY,
+  addFinal,
+  clearEntries,
+  emptyTranscript,
+  onReady,
+  parseTranscript,
+  type Transcript,
+} from './transcript.js';
+import { TIMING_KEY, addTiming, parseTiming, parseTimings } from './timing.js';
+import { VOICE_STATS_KEY, parseVoiceStats } from './voice-stats.js';
 
 const OFFSCREEN_URL = 'offscreen.html';
+/** Relay events a tab may see; speech (`audio`, `audio_start`, `audio_end`) and `timing` never go to a page. */
+const FORWARDED_TYPES: ReadonlySet<string> = new Set<ForwardedRelayEvent['type']>([
+  'ready',
+  'partial',
+  'final',
+  'usage',
+  'error',
+]);
 const PING_MS = 1_000;
 
 /**
@@ -51,7 +71,27 @@ function publicSession(s: Stored): Session {
     detected: s.detected,
     remainingSeconds: s.remainingSeconds,
     notice: s.notice,
+    voiceRequested: s.voiceRequested,
+    voice: s.voice,
+    voiceFellBack: s.voiceFellBack,
   };
+}
+
+// ---- transcript: sentences of the current session, for extension pages only (storage.session is not open to
+// content scripts) ----
+
+let transcript: Transcript | null = null;
+
+async function getTranscript(): Promise<Transcript> {
+  if (transcript) return transcript;
+  const got = await chrome.storage.session.get(TRANSCRIPT_KEY);
+  transcript = parseTranscript(got[TRANSCRIPT_KEY]);
+  return transcript;
+}
+
+async function setTranscript(next: Transcript): Promise<void> {
+  transcript = next;
+  await chrome.storage.session.set({ [TRANSCRIPT_KEY]: next });
 }
 
 async function getSession(): Promise<Stored> {
@@ -190,6 +230,9 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
     sendToTab(current.tabId, { to: 'content', type: 'session', session: { ...IDLE_SESSION, tabId: current.tabId } });
   }
   const sessionId = crypto.randomUUID();
+  await setTranscript(emptyTranscript());
+  await chrome.storage.session.set({ [TIMING_KEY]: [] });
+  await chrome.storage.session.remove(VOICE_STATS_KEY);
   // set before the offscreen document can answer; its messages are handled after this start (serial)
   void setSession({
     ...IDLE,
@@ -199,6 +242,7 @@ async function startSession(tabId: number, origin: string | null, invoked: boole
     targetLang: settings.targetLang,
     origin,
     sessionId,
+    voiceRequested: settings.audioMode === 'translated',
   });
   try {
     await ensureOffscreen();
@@ -217,8 +261,18 @@ async function stopSession(): Promise<void> {
   }
   await closeOffscreen();
   const s = await getSession();
-  if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null) {
-    await setSession({ state: 'idle', code: null, sessionId: null, detected: null, remainingSeconds: null, notice: null });
+  if (s.state !== 'idle' || s.code !== null || s.sessionId !== null || s.notice !== null || s.voiceFellBack) {
+    await setSession({
+      state: 'idle',
+      code: null,
+      sessionId: null,
+      detected: null,
+      remainingSeconds: null,
+      notice: null,
+      voiceRequested: false,
+      voice: null,
+      voiceFellBack: false,
+    });
   }
 }
 
@@ -285,6 +339,9 @@ function onMessage(
     case 'stop':
       void serial(stopSession);
       return;
+    case 'clearTranscript':
+      void serial(async () => setTranscript(clearEntries(await getTranscript())));
+      return;
     case 'getState': {
       const tabId = sender.tab?.id;
       if (tabId === undefined) return;
@@ -309,19 +366,60 @@ function onMessage(
       void serial(async () => {
         const s = await getSession();
         if (!isCurrentSession(msg.sessionId, s.sessionId) || s.tabId === null || !isActive(s)) return;
+        // speech is played in the offscreen document; neither it nor the transcript goes to a web page
+        if (!FORWARDED_TYPES.has((msg.event as { type: string }).type)) return;
         sendToTab(s.tabId, { to: 'content', type: 'relay', event: msg.event });
+        if (msg.event.type === 'ready') {
+          await setTranscript(onReady(await getTranscript()));
+          if (await rememberVoices(msg.event)) await setSession({ voiceFellBack: true });
+        } else if (msg.event.type === 'final') await setTranscript(addFinal(await getTranscript(), msg.event));
         const patch = relayPatch(s, msg.event);
         if (patch) await setSession(patch);
+      });
+      return;
+    case 'offscreenTiming':
+      void serial(async () => {
+        const s = await getSession();
+        const t = parseTiming(msg.timing);
+        if (!t || !isCurrentSession(msg.sessionId, s.sessionId) || !isActive(s)) return;
+        // numbers only, for the side view: storage.session is not open to content scripts, and no tab is told
+        const got = await chrome.storage.session.get(TIMING_KEY);
+        await chrome.storage.session.set({ [TIMING_KEY]: addTiming(parseTimings(got[TIMING_KEY]), t) });
+      });
+      return;
+    case 'offscreenVoiceStats':
+      void serial(async () => {
+        const s = await getSession();
+        const stats = parseVoiceStats(msg.stats);
+        if (!stats || !isCurrentSession(msg.sessionId, s.sessionId) || !isActive(s)) return;
+        // numbers only, for the side view, like the timings
+        await chrome.storage.session.set({ [VOICE_STATS_KEY]: stats });
       });
       return;
   }
 }
 
+/**
+ * Keeps the relay's voice list for the Settings dropdown. Returns true when the saved voice is not in it: the setting
+ * goes back to the default (`''`) and the caller tells the side view.
+ */
+async function rememberVoices(e: ForwardedRelayEvent & { type: 'ready' }): Promise<boolean> {
+  if (!e.voice || !e.voices || e.voices.length === 0) return false;
+  const saved = (await loadSettings()).voiceSpeaker;
+  const prev = parseVoiceList((await chrome.storage.session.get(VOICES_KEY))[VOICES_KEY]);
+  // `voiceId` is the relay's default only while no persona was asked for
+  const list: VoiceList = { voices: e.voices, voiceId: saved === '' ? (e.voiceId ?? '') : (prev?.voiceId ?? '') };
+  await chrome.storage.session.set({ [VOICES_KEY]: list });
+  if (!voiceMissing(list, saved)) return false;
+  await saveSettings({ voiceSpeaker: '' });
+  return true;
+}
+
 /** What the side view shows from a relay event: remaining minutes and the detected language, when they change. */
-function relayPatch(s: Stored, e: RelayEvent): Partial<Stored> | null {
+function relayPatch(s: Stored, e: ForwardedRelayEvent): Partial<Stored> | null {
   switch (e.type) {
     case 'ready':
-      return { remainingSeconds: e.remainingSeconds, detected: null };
+      return { remainingSeconds: e.remainingSeconds, detected: null, voice: e.voice };
     case 'usage':
       return e.remainingSeconds === s.remainingSeconds ? null : { remainingSeconds: e.remainingSeconds };
     case 'partial':
@@ -385,9 +483,26 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (after.originalVolume !== before.originalVolume) {
       await sendToOffscreen({ to: 'offscreen', type: 'setVolume', volume: after.originalVolume }).catch(() => undefined);
     }
+    if (after.voiceSpeaker !== before.voiceSpeaker) {
+      // same path as a language change: a new relay connection, the capture stays; the offscreen document clears the
+      // playback queue with the old connection
+      if (after.voiceSpeaker !== '' && s.voiceFellBack) await setSession({ voiceFellBack: false });
+      // not after the fall-back to the default: that connection is already the one with the default, and its `ready`
+      // has been seen
+      const fellBack = after.voiceSpeaker === '' && s.voiceFellBack;
+      if (after.audioMode === 'translated' && !fellBack) await setSession({ voice: null });
+      await sendToOffscreen({ to: 'offscreen', type: 'setVoiceSpeaker', voiceSpeaker: after.voiceSpeaker }).catch(
+        () => undefined,
+      );
+    }
+    if (after.audioMode !== before.audioMode) {
+      // same path as a language change: the relay connection restarts, the capture stays
+      await setSession({ voiceRequested: after.audioMode === 'translated', voice: null });
+      await sendToOffscreen({ to: 'offscreen', type: 'setAudioMode', audioMode: after.audioMode }).catch(() => undefined);
+    }
     if (langsChanged) {
       // keeps the capture; only the relay connection restarts with the new languages
-      await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang, detected: null });
+      await setSession({ sourceLang: after.sourceLang, targetLang: after.targetLang, detected: null, voice: null });
       await sendToOffscreen({
         to: 'offscreen',
         type: 'setLanguages',
@@ -401,7 +516,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
 async function reset(): Promise<void> {
   await closeOffscreen();
   cached = null;
-  await chrome.storage.session.remove(SESSION_KEY);
+  transcript = null;
+  await chrome.storage.session.remove([SESSION_KEY, TRANSCRIPT_KEY, TIMING_KEY, VOICE_STATS_KEY]);
   await chrome.action.setBadgeText({ text: '' });
 }
 

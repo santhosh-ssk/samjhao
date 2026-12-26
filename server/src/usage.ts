@@ -3,6 +3,7 @@ import type { Config } from './config.js';
 export interface UsageRecord {
   sttSeconds: number;
   translateChars: number;
+  ttsChars: number;
   inr: number;
 }
 
@@ -13,11 +14,12 @@ export interface UsageStore {
   add(userId: string, isoDate: string, delta: UsageRecord): Promise<void>;
 }
 
-const empty = (): UsageRecord => ({ sttSeconds: 0, translateChars: 0, inr: 0 });
+const empty = (): UsageRecord => ({ sttSeconds: 0, translateChars: 0, ttsChars: 0, inr: 0 });
 
 function accumulate(into: UsageRecord, delta: UsageRecord): void {
   into.sttSeconds += delta.sttSeconds;
   into.translateChars += delta.translateChars;
+  into.ttsChars += delta.ttsChars;
   into.inr += delta.inr;
 }
 
@@ -54,9 +56,14 @@ export class MemoryUsageStore implements UsageStore {
 export function costInr(
   sttSeconds: number,
   translateChars: number,
-  config: Pick<Config, 'sttInrPerMin' | 'translateInrPer1k'>,
+  ttsChars: number,
+  config: Pick<Config, 'sttInrPerMin' | 'translateInrPer1k' | 'ttsInrPer1k'>,
 ): number {
-  return (sttSeconds / 60) * config.sttInrPerMin + (translateChars / 1000) * config.translateInrPer1k;
+  return (
+    (sttSeconds / 60) * config.sttInrPerMin +
+    (translateChars / 1000) * config.translateInrPer1k +
+    (ttsChars / 1000) * config.ttsInrPer1k
+  );
 }
 
 export type RefusalCode = 'quota' | 'budget_daily' | 'budget_total' | 'busy';

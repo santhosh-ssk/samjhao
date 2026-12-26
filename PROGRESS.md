@@ -50,8 +50,95 @@ Added:
   session. The relay URL must be `wss://` (or `ws://` to this computer); audio set-up failures release the capture;
   a relay without `ready` within 10 s ends the session.
 
+- Subtitles switch, live Transcript tab and translated voice (branch `agent/voice`):
+  - Relay: Sarvam text-to-speech per translated sentence (`synthesize`, one retry after 300 ms, 20 s timeout), asked
+    for with `&voice=1`; `ready.voice`; `audio` messages sent after their `final`, in `id` order, `tts_failed` and
+    `skipped` errors; at most 2 requests in flight and 3 waiting per session. Speech characters are metered per attempt
+    (`ttsChars` in the usage record, in `costInr`, budgets and logs). All speech settings come from the environment
+    (`TTS_MODEL`, `TTS_SPEAKER`, `TTS_LANGS`, `TTS_MAX_CHARS`, ...); an unset `TTS_MODEL` turns the feature off.
+  - Extension: `showSubtitles` and `audioMode` settings and side-view controls; speech decoded and played in the
+    offscreen document with catch-up rates and the original turned down; a real Transcript tab backed by
+    `chrome.storage.session` with Copy, Clear and "Jump to latest"; status line when voice is unavailable.
+  - Tests added for the relay (fake speech endpoint) and for the extension's pure logic. The extension side is not
+    tried in a browser yet.
+- Low-delay voice, round 2 (branch `agent/voice`):
+  - Relay: speech from Sarvam's HTTP stream endpoint as raw PCM (`TTS_STREAMING`, `TTS_STREAM_URL`,
+    `TTS_STREAM_SAMPLE_RATE`), forwarded as it arrives: `audio_start`, binary frames (4-byte id + even PCM),
+    `audio_end`; `ready.voiceStream`. 20 s / 8 s-without-a-byte timeouts; one whole-clip fallback (PCM, WAV header
+    stripped) when the stream fails before its first byte; no retry after bytes; client disconnect aborts requests.
+    Every attempt metered, fallback included. `TTS_STREAMING=0` keeps round 1's `audio` messages.
+  - Pace instead of pitch: the relay sets `pace` from its backlog (×1.1 with one waiting, ×1.2 with more, at most
+    2.0); the extension's faster playback rates are gone.
+  - Timing per sentence (`heardMs`, `translateMs`, `ttsFirstMs`, `ttsTotalMs`) as a `timing` message; session-end log
+    has p50/p95 per stage and counts of skipped, failed and 429. Optional `STT_SILENCE_MS`.
+  - Extension: pure streamed-speech scheduler (id order, 0.12 s lead after silence, 5 s release without `audio_end`,
+    backlog of 3, 60 s held cap) with a thin Web Audio layer in the offscreen document; the side view shows "Delay:
+    listen · translate · voice" from the last 10 sentences. Timing goes to the service worker and
+    `chrome.storage.session` only, never to a tab.
+  - Offline tests: fake chunked stream endpoint with injected delays and a hand-moved clock; scheduler, frame parser
+    and timing tests. Not yet tried against Sarvam or in a browser.
+  - Review fixes: the next streamed sentence starts only when under 2 s of audio is scheduled ahead (speech made
+    faster than real time no longer piles up, and the backlog rule applies); a sentence cut off for a slow client ends
+    as `tts_failed` on the fallback path too; `translateMs` uses the injected clock.
+- Voice round 3 (branch `agent/voice`), after a live test (English lecture to Tamil) showed 5-13 s lost waiting for
+  full stops, voice about twice as long as the speech, and no record of what the player dropped:
+  - Segmenter: cuts at the last clause mark (`,` `;` `:` or a dash, followed by another word) once the piece has
+    `SEGMENT_CLAUSE_MIN_CHARS` (45) characters and 4 words; a sentence under 20 characters goes out with the next
+    clause instead of waiting for the next full stop; a wait limit (`SEGMENT_MAX_WAIT_MS`, 6 s, 8 words) cuts leaving
+    the newest 2 words, checked on each partial and the limit tick. Injected clock. `0` switches either off;
+    `SEGMENT_CLAUSE_MIN_CHARS=0` gives round 2's cuts. `final` gains `part` (`clause` or `sentence`).
+  - Relay: the voice is fitted to the speaker's time: `pace` = estimated length (chars ÷ chars per second) ÷ the
+    piece's `heardMs` (at least 1.5 s), between `TTS_PACE` and `TTS_PACE_MAX` (1.5), backlog factor on top. Chars per
+    second starts at `TTS_CHARS_PER_SEC` (14) and is learned per session from the streamed audio (moving average,
+    weight 0.3, kept within 5-40). `timing` gains `pace` and `audioMs`. A piece without speech gets `audio_end`
+    `"error":"none"`. `client_stats` from the client is logged in `session_end` (numbers only) and otherwise ignored.
+  - Extension: the player counts received, started, finished and dropped (`backlog`, `held_cap`, `reset`,
+    `late_end`) and the queued audio; the side view shows "Voice: 12 played · 1 dropped · 3.2 s queued" and the
+    relay gets the counts every 10 s and at stop. First-sentence path reviewed: an `audio_end` without frames no
+    longer takes a place in the backlog, the missing-`audio_end` wait starts at a sentence's turn, and a suspended
+    audio context is resumed when voice arrives.
+  - Offline tests for all of it (the live fixture among them). Not yet tried against Sarvam or in a browser.
+  - Review fixes: word alignment ignores tokens without letters or digits (a revised ` - ` no longer loses a word) and,
+    when the last emitted word is revised ("buy" to "by"), aligns on the words before it, so the next word is not
+    lost; the player waits 25 s (not 5 s) for a sentence's first frame, so a slow first byte or whole-clip fallback
+    still plays; the backlog pace test no longer depends on which of two requests reaches the fake server first.
+- Round 4, voice persona (the voice sounded like an old person): the Settings tab has a Voice dropdown.
+  - Relay: `TTS_SPEAKERS` (`id=Label` list, only from the environment; `TTS_SPEAKER` stays the default and is put in
+    front if missing; invalid entries fail start-up). `ready` gains `voices` and `voiceId` when voice is on. `/live`
+    takes `&speaker=<id>`; an id outside the list closes with `bad_speaker`; it is used for the stream and the
+    whole-clip call alike and logged as `speakerIndex` only. `defaults.conf` lists six personas.
+  - Extension: setting `voiceSpeaker` (`''` = default); the service worker keeps the last list in
+    `chrome.storage.session`; the dropdown shows only with "Translated voice" ("Start once to load voices" before any
+    list); a change reconnects without a new capture and clears the queue; a saved persona missing from a new list (or
+    `bad_speaker`) falls back to `''` with a status line. The URL builder adds `&speaker=` only with voice and a valid id.
+  - Offline tests for both sides. Not yet tried against Sarvam or in a browser.
+
+## 2026-12-26
+
+- Voice round 5, segmenter review fixes (live: 22 pieces voiced, none dropped, but the Tamil voice said "but, but"):
+  - A carried fragment loses its last 1 to 3 words when the next text starts with the same words (case and
+    punctuation ignored), so `But` + `But something…` is said once.
+  - When the word before the last emitted word is revised ("ideas but" to "identities. But"), alignment uses the last
+    emitted word alone (nearest occurrence, within one word of its old position) before falling back to character
+    position. As a last guard, after a piece that ends in a word (no punctuation), a next piece of the same utterance
+    (or starting with a carry) that starts with that word drops it. Repeats inside one piece and after punctuation
+    ("…of that. That is", "very, very") are kept.
+  - Independent review: two word-loss paths found and fixed before merge (single-word alignment jumping to a later
+    copy of the word; the guard dropping "very, very" across a comma cut).
+  - Words include combining marks (and the Indic joiners), so a wait-limit cut no longer splits a Hindi or Tamil word
+    such as `चाहिए`; a 240-character run without whitespace is not cut before a combining mark either.
+  - A partial shorter than the emitted text no longer moves the emitted point back (nothing said again on regrowth),
+    and a partial for an utterance that already has its final is ignored.
+  - README: `TTS_MODEL`, `TTS_SPEAKER` and `TTS_SPEAKERS` must be set together (a persona of another model fails
+    upstream with no other sign).
+  - Offline tests, one per finding. Not yet tried against Sarvam.
+
 Next:
-- Load and try the extension on the host (YouTube, fullscreen, language switch, relay down).
+- Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
+- Live test of streamed speech against Sarvam: confirm the stream answers raw `linear16` without a header, and read
+  the delay line and `session_end` percentiles on real videos.
+- Live test of round 3: grade clause-cut translations on saved text (Tamil first) before a demo, and compare the
+  side view's "Voice" line with `session_end`'s `client*` fields.
 - Sign-in (replaces `AUTH_DISABLED` development users).
-- Voice dubbing (text-to-speech) and pause-and-explain / quiz.
+- Pause-and-explain / quiz.
 - Persistent `UsageStore`.

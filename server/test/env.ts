@@ -1,3 +1,11 @@
+/** Made-up speech settings, added on top of `testEnv()` by tests that exercise voice. */
+export const ttsTestEnv = {
+  TTS_MODEL: 'tts-test',
+  TTS_SPEAKER: 'speaker-test',
+  TTS_LANGS: 'bn-IN,en-IN,hi-IN,ta-IN',
+  TTS_MAX_CHARS: '2500',
+};
+
 /** A complete relay environment with made-up model names, so no test depends on a real one. */
 export function testEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {

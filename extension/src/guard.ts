@@ -19,8 +19,8 @@ export type SenderKind = 'content' | 'offscreen' | 'page' | null;
 const ALLOWED: Record<Exclude<SenderKind, null>, readonly string[]> = {
   // a web page can make its content script send these, so neither may start, stop or change anything
   content: ['getState', 'openSidePanel'],
-  offscreen: ['offscreenStatus', 'offscreenRelay'],
-  page: ['start', 'stop'],
+  offscreen: ['offscreenStatus', 'offscreenRelay', 'offscreenTiming', 'offscreenVoiceStats'],
+  page: ['start', 'stop', 'clearTranscript'],
 };
 
 function extensionPath(url: string | undefined, extensionId: string): string | null {

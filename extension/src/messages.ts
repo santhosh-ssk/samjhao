@@ -1,4 +1,7 @@
-import type { Settings } from './settings.js';
+import type { AudioMode, Settings } from './settings.js';
+import { parseTiming, type SentenceTiming } from './timing.js';
+import type { VoiceStats } from './voice-stats.js';
+import { isVoiceId, parseVoices, type Voice } from './voices.js';
 
 // ---- relay protocol (see README.md) ----
 
@@ -6,6 +9,13 @@ export interface RelayReady {
   type: 'ready';
   userId: string;
   remainingSeconds: number;
+  /** The relay will send speech for this connection. */
+  voice: boolean;
+  /** Speech comes streamed (`audio_start`, binary frames, `audio_end`) rather than as whole `audio` clips. */
+  voiceStream: boolean;
+  /** The personas to choose from and the one in use; only when `voice` is true. */
+  voices?: Voice[];
+  voiceId?: string;
 }
 export interface RelayPartial {
   type: 'partial';
@@ -31,7 +41,48 @@ export interface RelayError {
   code: string;
   message: string;
 }
-export type RelayEvent = RelayReady | RelayPartial | RelayFinal | RelayUsage | RelayError;
+/** Speech for the final with the same id: base64 audio, or the reason there is none. */
+export interface RelayAudio {
+  type: 'audio';
+  id: number;
+  mime?: 'audio/mpeg' | 'audio/wav';
+  data?: string;
+  error?: 'tts_failed' | 'skipped';
+}
+/** Streamed speech for the final with the same id begins: binary frames of 16-bit mono PCM at `sampleRate` follow. */
+export interface RelayAudioStart {
+  type: 'audio_start';
+  id: number;
+  sampleRate: number;
+}
+/** No more frames for `id`; `none`: the piece gets no speech (no `audio_start` was sent). */
+export interface RelayAudioEnd {
+  type: 'audio_end';
+  id: number;
+  error?: 'tts_failed' | 'skipped' | 'none';
+}
+/** The relay's delays for one sentence (numbers only). */
+export interface RelayTiming extends SentenceTiming {
+  type: 'timing';
+}
+export type RelayEvent =
+  | RelayReady
+  | RelayPartial
+  | RelayFinal
+  | RelayUsage
+  | RelayError
+  | RelayAudio
+  | RelayAudioStart
+  | RelayAudioEnd
+  | RelayTiming;
+/**
+ * What may leave the offscreen document for a tab: speech is played there and never forwarded, and timing goes only
+ * to the service worker (as `offscreenTiming`), never to a page.
+ */
+export type ForwardedRelayEvent = Exclude<RelayEvent, RelayAudio | RelayAudioStart | RelayAudioEnd | RelayTiming>;
+
+/** Longest base64 audio accepted (about 12 MB of audio). */
+export const MAX_AUDIO_CHARS = 16_000_000;
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const isStr = (v: unknown): v is string => typeof v === 'string';
@@ -48,10 +99,20 @@ export function parseRelayEvent(data: string): RelayEvent | null {
   }
   if (!isObj(m)) return null;
   switch (m.type) {
-    case 'ready':
-      return isNum(m.remainingSeconds)
-        ? { type: 'ready', userId: isStr(m.userId) ? m.userId : '', remainingSeconds: m.remainingSeconds }
-        : null;
+    case 'ready': {
+      if (!isNum(m.remainingSeconds)) return null;
+      const voice = m.voice === true;
+      const voices = voice ? parseVoices(m.voices) : [];
+      return {
+        type: 'ready',
+        userId: isStr(m.userId) ? m.userId : '',
+        remainingSeconds: m.remainingSeconds,
+        voice,
+        voiceStream: m.voiceStream === true,
+        ...(voices.length > 0 ? { voices } : {}),
+        ...(voice && isStr(m.voiceId) && isVoiceId(m.voiceId) ? { voiceId: m.voiceId } : {}),
+      };
+    }
     case 'partial':
       return isStr(m.text) && isStr(m.lang) ? { type: 'partial', text: m.text, lang: m.lang } : null;
     case 'final': {
@@ -64,6 +125,28 @@ export function parseRelayEvent(data: string): RelayEvent | null {
         translateMs: isNum(m.translateMs) ? m.translateMs : 0,
         ...(m.error === 'translate_failed' ? { error: 'translate_failed' as const } : {}),
       };
+    }
+    case 'audio': {
+      if (!isNum(m.id)) return null;
+      if (isStr(m.data)) {
+        if (m.data === '' || m.data.length > MAX_AUDIO_CHARS) return null;
+        if (m.mime !== 'audio/mpeg' && m.mime !== 'audio/wav') return null;
+        return { type: 'audio', id: m.id, mime: m.mime, data: m.data };
+      }
+      return m.error === 'tts_failed' || m.error === 'skipped' ? { type: 'audio', id: m.id, error: m.error } : null;
+    }
+    case 'audio_start':
+      return Number.isInteger(m.id) && isNum(m.sampleRate)
+        ? { type: 'audio_start', id: m.id as number, sampleRate: m.sampleRate }
+        : null;
+    case 'audio_end':
+      if (!Number.isInteger(m.id)) return null;
+      return m.error === 'tts_failed' || m.error === 'skipped' || m.error === 'none'
+        ? { type: 'audio_end', id: m.id as number, error: m.error }
+        : { type: 'audio_end', id: m.id as number };
+    case 'timing': {
+      const t = parseTiming(m);
+      return t ? { type: 'timing', ...t } : null;
     }
     case 'usage':
       return isNum(m.remainingSeconds)
@@ -99,6 +182,12 @@ export interface Session {
   remainingSeconds: number | null;
   /** A start that failed on one tab while a session ran on another (that session is kept). */
   notice: { tabId: number; code: string } | null;
+  /** Translated voice was asked of the relay for this session. */
+  voiceRequested: boolean;
+  /** The relay's answer to that (`ready.voice`); null until it has answered. */
+  voice: boolean | null;
+  /** The saved voice was not in the relay's list and the default is used; shown in the status line until stop. */
+  voiceFellBack: boolean;
 }
 
 export const IDLE_SESSION: Readonly<Session> = {
@@ -110,6 +199,9 @@ export const IDLE_SESSION: Readonly<Session> = {
   detected: null,
   remainingSeconds: null,
   notice: null,
+  voiceRequested: false,
+  voice: null,
+  voiceFellBack: false,
 };
 
 /** `chrome.storage.session` key of the session. */
@@ -132,6 +224,7 @@ export type ToBackground =
   // from the side view (an extension page, never a tab)
   | { to: 'background'; type: 'start'; tabId: number }
   | { to: 'background'; type: 'stop' }
+  | { to: 'background'; type: 'clearTranscript' }
   // from the content script
   | { to: 'background'; type: 'getState' }
   | { to: 'background'; type: 'openSidePanel' }
@@ -143,7 +236,9 @@ export type ToBackground =
       state: 'starting' | 'live' | 'error' | 'ended';
       code?: string;
     }
-  | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: RelayEvent };
+  | { to: 'background'; type: 'offscreenRelay'; sessionId: string; event: ForwardedRelayEvent }
+  | { to: 'background'; type: 'offscreenTiming'; sessionId: string; timing: SentenceTiming }
+  | { to: 'background'; type: 'offscreenVoiceStats'; sessionId: string; stats: VoiceStats };
 
 /** Reply to `getState`: the session, and whether it belongs to the asking tab. */
 export interface StateReply {
@@ -157,7 +252,9 @@ export type ToOffscreen =
   | { to: 'offscreen'; type: 'start'; sessionId: string; streamId: string; tabId: number; settings: Settings }
   | { to: 'offscreen'; type: 'stop' }
   | { to: 'offscreen'; type: 'setVolume'; volume: number }
-  | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string };
+  | { to: 'offscreen'; type: 'setLanguages'; sourceLang: string; targetLang: string }
+  | { to: 'offscreen'; type: 'setAudioMode'; audioMode: AudioMode }
+  | { to: 'offscreen'; type: 'setVoiceSpeaker'; voiceSpeaker: string };
 
 // ---- service worker -> content script ----
 
@@ -165,7 +262,7 @@ export type ToContent =
   /** Answered with `{ ok: true }`: tells the service worker the content script is present. */
   | { to: 'content'; type: 'ping' }
   | { to: 'content'; type: 'session'; session: Session }
-  | { to: 'content'; type: 'relay'; event: RelayEvent };
+  | { to: 'content'; type: 'relay'; event: ForwardedRelayEvent };
 
 export type AnyMessage = ToBackground | ToOffscreen | ToContent;
 

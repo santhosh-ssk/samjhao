@@ -147,12 +147,17 @@ test('relay: auth, ready, partial, ordered finals, metering', async () => {
   assert.equal(q.get('stream_type'), 'stream-test');
   assert.deepEqual(stt.frames, [3200, 3200, 3200]);
 
-  const seq = c.msgs.map((m) => (m['type'] === 'final' ? `final${m['id']}` : m['type']));
-  assert.deepEqual(seq, ['ready', 'partial', 'final0', 'final1']);
+  const seq = c.msgs.map((m) => (m['type'] === 'final' || m['type'] === 'timing' ? `${m['type']}${m['id']}` : m['type']));
+  // with voice off, each final is followed by its timing
+  assert.deepEqual(seq, ['ready', 'partial', 'final0', 'timing0', 'final1', 'timing1']);
+  assert.equal(c.msgs[0]!['voiceStream'], false);
   const f0 = c.msgs[2] as Msg;
   assert.deepEqual(f0['source'], { text: 'This is the first sentence.', lang: 'en-IN' });
   assert.deepEqual(f0['translated'], { text: 'HI(This is the first sentence.)', lang: 'hi-IN' });
-  assert.deepEqual((c.msgs[3] as Msg)['translated'], { text: 'HI(And the second one.)', lang: 'hi-IN' });
+  assert.deepEqual((c.msgs[4] as Msg)['translated'], { text: 'HI(And the second one.)', lang: 'hi-IN' });
+  const t0 = c.msgs[3] as Msg;
+  assert.deepEqual(Object.keys(t0).sort(), ['heardMs', 'id', 'translateMs', 'type']);
+  assert.ok((t0['heardMs'] as number) >= 0 && (t0['translateMs'] as number) >= 0);
 
   c.ws.close();
   const chars = 'This is the first sentence.'.length + 'And the second one.'.length;
