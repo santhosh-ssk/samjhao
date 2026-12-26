@@ -19,11 +19,11 @@ await esbuild.build({ ...common, format: 'iife', entryPoints: [join(src, 'conten
 await esbuild.build({
   ...common,
   format: 'esm',
-  entryPoints: ['background.ts', 'offscreen.ts', 'options.ts', 'sidepanel.ts'].map((f) => join(src, f)),
+  entryPoints: ['background.ts', 'offscreen.ts', 'options.ts', 'sidepanel.ts', 'mic.ts'].map((f) => join(src, f)),
 });
 
 copyFileSync(join(here, 'manifest.json'), join(dist, 'manifest.json'));
-for (const f of ['offscreen.html', 'options.html', 'sidepanel.html', 'page.css']) copyFileSync(join(src, f), join(dist, f));
+for (const f of ['offscreen.html', 'options.html', 'sidepanel.html', 'mic.html', 'page.css']) copyFileSync(join(src, f), join(dist, f));
 for (const size of [16, 48, 128]) writeFileSync(join(dist, 'icons', `icon${size}.png`), icon(size));
 
 checkManifest();
@@ -39,9 +39,10 @@ function checkManifest() {
     ...Object.values(m.action.default_icon),
     ...m.content_scripts.flatMap((c) => [...(c.js ?? []), ...(c.css ?? [])]),
     'offscreen.html',
+    'mic.html',
     'pcm-worklet.js',
   ];
-  for (const page of ['offscreen.html', 'options.html', 'sidepanel.html']) {
+  for (const page of ['offscreen.html', 'options.html', 'sidepanel.html', 'mic.html']) {
     const html = readFileSync(join(dist, page), 'utf8');
     for (const [, ref] of html.matchAll(/(?:src|href)="([^"]+)"/g)) files.push(ref);
   }

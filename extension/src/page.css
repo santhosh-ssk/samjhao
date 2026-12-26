@@ -82,4 +82,12 @@ input[type="checkbox"] { accent-color: #ffd54a; width: 18px; height: 18px; margi
 .history .h-title { font-weight: 700; overflow-wrap: anywhere; }
 .history .row { flex-wrap: wrap; gap: 8px; }
 button.danger { border-color: #ff6b6b; color: #ff6b6b; }
+
+/* explain */
+.explain { display: flex; flex-direction: column; gap: 8px; }
+.board-host { width: 100%; }
+.board { display: block; width: 100%; height: auto; border-radius: 8px; border: 6px solid #4a3426; box-sizing: border-box; }
+.caption { min-height: 2.9em; font-size: 15px; }
+.explain .controls { flex-wrap: wrap; gap: 8px; }
+.explain .ask input { flex: 1; }
 button.danger.armed { background: #ff6b6b; color: #111; }

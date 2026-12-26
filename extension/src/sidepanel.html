@@ -95,10 +95,23 @@
         <div id="tList" class="transcript" role="log" aria-label="Transcript" tabindex="0" hidden></div>
         <button id="tJump" type="button" hidden>Jump to latest</button>
       </section>
-      <section id="panel-explain" role="tabpanel" aria-labelledby="tab-explain" tabindex="0" hidden>
-        <h2>Explain</h2>
-        <p>Explain: pause the video and ask Samjhao, by voice, to explain what was just said.</p>
-        <p class="muted">Coming soon</p>
+      <section id="panel-explain" role="tabpanel" aria-labelledby="tab-explain" tabindex="0" class="explain" hidden>
+        <p id="xStatus" role="status">Ready</p>
+        <div id="xBoard" class="board-host"></div>
+        <p id="xCaption" class="caption" dir="auto" aria-live="polite"></p>
+        <form id="xAskForm" class="row ask" hidden>
+          <input id="xAsk" type="text" maxlength="500" autocomplete="off" aria-label="Type a question" placeholder="Type a question" />
+          <button type="submit" class="choice">Ask</button>
+        </form>
+        <div class="row controls">
+          <button id="xStart" type="button">Start explain</button>
+          <button id="xStop" type="button" class="choice" hidden>Stop</button>
+          <button id="xMute" type="button" class="choice" aria-pressed="false" disabled>Mute microphone</button>
+          <button id="xClear" type="button" class="choice">Clear board</button>
+          <button id="xBack" type="button" class="choice">Back to video</button>
+          <label class="switch"><input id="xBarge" type="checkbox" role="switch" checked /> Interrupt by speaking</label>
+        </div>
+        <p id="xRemaining" class="muted" hidden></p>
       </section>
       <section id="panel-quiz" role="tabpanel" aria-labelledby="tab-quiz" tabindex="0" hidden>
         <h2>Quiz</h2>

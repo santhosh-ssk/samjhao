@@ -1,10 +1,20 @@
 // Content script: finds the main video, draws the round "स" button and the subtitles over it, and renders what the
-// service worker relays. It writes no settings and sends only `getState` and `openSidePanel`, and, while a session is
+// service worker relays (and pauses or plays the video when the Explain call asks through the service worker). It
+// writes no settings and sends only `getState` and `openSidePanel`, and, while a session is
 // live on this tab with "Remember" on, the video's time and key frames to the service worker (never anywhere else):
 // everything else is controlled from the side view.
 import { HistoryCapture } from './capture.js';
 import { fabVisible, type Rect } from './fab.js';
-import { IDLE_SESSION, isMessageTo, type ForwardedRelayEvent, type Session, type StateReply, type ToBackground } from './messages.js';
+import {
+  IDLE_SESSION,
+  isMessageTo,
+  type ContentVideoReply,
+  type ForwardedRelayEvent,
+  type Session,
+  type StateReply,
+  type ToBackground,
+  type VideoAction,
+} from './messages.js';
 import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, mergeSettings, type Settings } from './settings.js';
 import { SubtitleState } from './subtitles.js';
 import { HOST_ATTR, Overlay } from './ui.js';
@@ -137,10 +147,22 @@ function main(): () => void {
   };
 
   const onMessage = (msg: unknown, sender: chrome.runtime.MessageSender, sendResponse: (r: unknown) => void): void => {
+    // only the extension itself (the service worker) is listened to
     if (sender.id !== chrome.runtime.id || !isMessageTo(msg, 'content')) return;
     if (msg.type === 'ping') sendResponse({ ok: true });
     else if (msg.type === 'session') onSession(msg.session, true);
+    else if (msg.type === 'videoControl') sendResponse(videoControl(msg.action));
     else if (thisTab) onRelay(msg.event);
+  };
+
+  /** Explain: pauses or plays the main video; answers with its time and whether it was already paused. */
+  const videoControl = (action: VideoAction): ContentVideoReply => {
+    const v = video ?? pickVideo();
+    if (!v) return { ok: false };
+    const paused = v.paused;
+    if (action === 'pause') v.pause();
+    else void v.play().catch(() => undefined);
+    return { ok: true, currentTime: v.currentTime, paused };
   };
 
   const askState = (): void => {

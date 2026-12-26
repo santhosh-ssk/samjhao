@@ -26,7 +26,10 @@ import {
   LOCAL_CODES,
   SESSION_KEY,
   isMessageTo,
+  parseContentVideoReply,
   type ForwardedRelayEvent,
+  type VideoAction,
+  type VideoControlReply,
   type RelayFinal,
   type Session,
   type StateReply,
@@ -35,7 +38,7 @@ import {
   type ToOffscreen,
 } from './messages.js';
 import { SETTINGS_KEY, loadSettings, mergeSettings, saveSettings, type Settings } from './settings.js';
-import { MAX_URL_CHARS } from './video-key.js';
+import { MAX_URL_CHARS, videoKeyOf } from './video-key.js';
 import { VOICES_KEY, parseVoiceList, voiceMissing, type VoiceList } from './voices.js';
 import {
   TRANSCRIPT_KEY,
@@ -480,6 +483,12 @@ function onMessage(
     case 'deleteAllVideos':
       void history.deleteAll().then(() => historyChanged('*'), logHistoryError('delete'));
       return;
+    case 'videoControl': {
+      const { tabId, action } = msg;
+      if (!Number.isInteger(tabId) || tabId < 0 || (action !== 'pause' && action !== 'play')) return;
+      void videoControl(tabId, action).then(sendResponse, () => sendResponse(null));
+      return true;
+    }
     case 'videoTime': {
       const tabId = sender.tab?.id;
       const t = parseVideoTime(msg);
@@ -618,6 +627,30 @@ function onMessage(
       });
       return;
   }
+}
+
+/**
+ * Explain: tells the tab's content script to pause or play its video, and answers with the video time and the tab's
+ * stored-video key (none for an incognito tab, which follows the history rule: session transcript only).
+ */
+async function videoControl(tabId: number, action: VideoAction): Promise<VideoControlReply> {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const incognito = !storesHistory(tab);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const answer = chrome.tabs
+    .sendMessage(tabId, { to: 'content', type: 'videoControl', action } satisfies ToContent)
+    .catch(() => null);
+  const timeout = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), PING_MS)));
+  const video = parseContentVideoReply(await Promise.race([answer, timeout]));
+  clearTimeout(timer);
+  let key: string | null = null;
+  if (!incognito) {
+    const s = await getSession();
+    const h = await getHistory();
+    // the live (or last) session's tab knows its video even when the tab's link is not visible to the extension
+    key = s.tabId === tabId && h.page !== null ? h.page.key : (videoKeyOf(tab?.url)?.key ?? null);
+  }
+  return { ...video, key, incognito };
 }
 
 /**
