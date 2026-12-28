@@ -1,5 +1,5 @@
 // Side view: Start/Stop and the status for the active tab of this window, then the Settings, Sketch, Transcript,
-// Explain, Quiz and History tabs (Sketch, Explain and Quiz are placeholders). Settings are saved at once; the service
+// Explain, Quiz and History tabs (Sketch and Quiz are placeholders; Explain is explain-tab.ts). Settings are saved at once; the service
 // worker applies them to a live session. The Transcript tab shows the current video's stored transcript (IndexedDB),
 // or, with "Remember" off, the list the service worker keeps in storage.session. Stored text is set with textContent
 // only; the only URLs made from stored data are object URLs of frames the extension stored itself.
@@ -7,6 +7,7 @@ import { HISTORY_KEY, HISTORY_REV_KEY, parseHistoryState } from './history-state
 import { exportDoc, exportName, formatTime, historyText, timeline, type ExportedFrame, type FrameRow, type SentenceRow, type VideoRecord } from './history.js';
 import { idbBackend } from './history-idb.js';
 import { coverageLine, historyReader } from './history-read.js';
+import { initExplainTab } from './explain-tab.js';
 import { LANGUAGES, languageLabel, languageName } from './languages.js';
 import { videoKeyOf } from './video-key.js';
 import { SESSION_KEY, type Session, type ToBackground } from './messages.js';
@@ -205,6 +206,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes[TRANSCRIPT_KEY]) {
     transcript = parseTranscript(changes[TRANSCRIPT_KEY].newValue);
     if (!useStored()) showSession();
+    explainTab.refresh();
   }
   if (area === 'session' && changes[HISTORY_KEY]) {
     // follows the video being watched; a video picked with "View" stays until another one is watched
@@ -224,6 +226,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const rev = changes[HISTORY_REV_KEY].newValue as { key?: unknown } | undefined;
     if (rev?.key === '*' || rev?.key === viewedKey) scheduleTranscript();
     scheduleHistory();
+    explainTab.refresh();
   }
 });
 
@@ -492,6 +495,7 @@ void chrome.storage.session.get([TRANSCRIPT_KEY, HISTORY_KEY]).then((got) => {
   currentKey = parseHistoryState(got[HISTORY_KEY]).page?.key ?? null;
   if (currentKey !== null && viewedKey === null) viewKey(currentKey, false);
   else refreshTranscript();
+  explainTab.refresh();
 });
 
 // ---- history: the stored videos, newest first (text with textContent only) ----
@@ -580,9 +584,24 @@ function scheduleHistory(): void {
 
 confirmButton(hDeleteAll, 'Delete all', () => send({ to: 'background', type: 'deleteAllVideos' }));
 
+// ---- explain: the voice call and its chalk board (explain-tab.ts) ----
+
+const explainTab = initExplainTab({
+  activeTabId: async () => {
+    await queryActiveTab();
+    return activeTabId;
+  },
+  currentKey: () => currentKey,
+  transcript: () => transcript,
+  reader,
+});
+
 // ---- tabs (ARIA tabs: arrow keys, Home and End move and select) ----
 
 function select(tab: HTMLButtonElement, focus: boolean): void {
+  // leaving the Explain tab ends its call
+  if (tab.id !== 'tab-explain' && !$<HTMLElement>('panel-explain').hidden) explainTab.leave();
+  if (tab.id === 'tab-explain') explainTab.refresh();
   for (const t of tabs) {
     const selected = t === tab;
     t.setAttribute('aria-selected', String(selected));

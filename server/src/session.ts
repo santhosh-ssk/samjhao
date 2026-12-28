@@ -14,7 +14,8 @@ import type {
   TimerApi,
   TranslateResult,
 } from './sarvam.js';
-import { costInr, isoDay } from './usage.js';
+import { parseAuth } from './auth.js';
+import { UsageWriter } from './usage.js';
 import type { Limits } from './usage.js';
 
 export interface SessionTimers {
@@ -114,7 +115,6 @@ const MAX_CLIENT_TEXT = 2_048;
 const BYTES_PER_SECOND = 32_000;
 const AUDIO_BURST_SECONDS = 3;
 const MAX_STT_BUFFER_BYTES = 1_000_000;
-const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
 
 export class Session {
   /** Resolves once the session has fully shut down and usage was written. */
@@ -168,15 +168,13 @@ export class Session {
   private forwardedBytes = 0;
   private droppedFrames = 0;
   private translatedChars = 0;
+  /** Audio seconds already handed to a usage write. */
   private writtenSeconds = 0;
-  private writtenChars = 0;
   private ttsChars = 0;
-  private writtenTtsChars = 0;
-  private sessionInr = 0;
+  private readonly usage: UsageWriter;
   private lang = '';
   private nextId = 0;
   private outChain: Promise<void> = Promise.resolve();
-  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly ws: WebSocket,
@@ -186,6 +184,7 @@ export class Session {
     this.done = new Promise((r) => (this.resolveDone = r));
     this.timers = { ...DEFAULT_TIMERS, ...deps.timers };
     this.now = deps.now ?? (() => new Date());
+    this.usage = new UsageWriter(deps.limits.store, deps.config, this.now);
     this.segmenter = new Segmenter({
       clauseMinChars: deps.config.segmentClauseMinChars,
       maxWaitMs: deps.config.segmentMaxWaitMs,
@@ -285,19 +284,9 @@ export class Session {
   private async handleAuth(raw: string): Promise<void> {
     clearTimeout(this.authTimer);
     this.authTimer = undefined;
-    let msg: unknown;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return void this.shutdown('bad_auth');
-    }
-    if (typeof msg !== 'object' || msg === null || (msg as { type?: unknown }).type !== 'auth') {
-      return void this.shutdown('bad_auth');
-    }
-    if (!this.deps.config.authDisabled) return void this.shutdown('auth_unavailable');
-    const devUser = (msg as { devUser?: unknown }).devUser ?? 'anonymous';
-    if (typeof devUser !== 'string' || !DEV_USER.test(devUser)) return void this.shutdown('bad_auth');
-    this.userId = `dev:${devUser}`;
+    const auth = parseAuth(raw, this.deps.config);
+    if (!auth.ok) return void this.shutdown(auth.code);
+    this.userId = auth.userId;
     this.authed = true;
 
     let check;
@@ -398,42 +387,34 @@ export class Session {
     }
   }
 
+  private get sessionInr(): number {
+    return this.usage.inr;
+  }
+
   /** Writes usage since the last write; serialised so every delta is added once. */
   private writeUsage(notify: boolean): Promise<void> {
-    const seconds = this.currentSeconds();
-    const chars = this.translatedChars;
-    const speechChars = this.ttsChars;
-    const delta = {
-      sttSeconds: seconds - this.writtenSeconds,
-      translateChars: chars - this.writtenChars,
-      ttsChars: speechChars - this.writtenTtsChars,
-      inr: 0,
+    this.writtenSeconds = this.currentSeconds();
+    const totals = {
+      sttSeconds: this.writtenSeconds,
+      translateChars: this.translatedChars,
+      ttsChars: this.ttsChars,
+      llmInTokens: 0,
+      llmOutTokens: 0,
     };
-    delta.inr = costInr(delta.sttSeconds, delta.translateChars, delta.ttsChars, this.deps.config);
-    this.writtenSeconds = seconds;
-    this.writtenChars = chars;
-    this.writtenTtsChars = speechChars;
-    this.sessionInr += delta.inr;
-    const day = isoDay(this.now());
-    this.writeChain = this.writeChain.then(async () => {
-      try {
-        await this.deps.limits.store.add(this.userId, day, delta);
-        if (!notify) return;
-        const used = (await this.deps.limits.store.getUser(this.userId)).sttSeconds;
-        const remainingSeconds = Math.max(0, this.deps.config.userFreeMinutes * 60 - used);
-        this.send({ type: 'usage', usedSeconds: used, remainingSeconds, sessionInr: round(this.sessionInr) });
-        this.deps.log('usage', {
-          user: this.userId,
-          target: this.params.target,
-          seconds: round(this.currentSeconds()),
-          ttsChars: this.ttsChars,
-          inr: round(this.sessionInr),
-        });
-      } catch {
-        this.deps.log('usage_write_failed', { user: this.userId });
-      }
-    });
-    return this.writeChain;
+    const after = async (): Promise<void> => {
+      if (!notify) return;
+      const used = (await this.deps.limits.store.getUser(this.userId)).sttSeconds;
+      const remainingSeconds = Math.max(0, this.deps.config.userFreeMinutes * 60 - used);
+      this.send({ type: 'usage', usedSeconds: used, remainingSeconds, sessionInr: round(this.sessionInr) });
+      this.deps.log('usage', {
+        user: this.userId,
+        target: this.params.target,
+        seconds: round(this.currentSeconds()),
+        ttsChars: this.ttsChars,
+        inr: round(this.sessionInr),
+      });
+    };
+    return this.usage.write(this.userId, totals, after, () => this.deps.log('usage_write_failed', { user: this.userId }));
   }
 
   private onPartial(idx: number, text: string, lang: string): void {

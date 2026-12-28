@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
+import { ExplainCall } from './explain.js';
+import type { ExplainDeps } from './explain.js';
 import { Session } from './session.js';
 import type { TimerApi } from './sarvam.js';
 import type { LogFn, SessionTimers } from './session.js';
@@ -16,6 +18,8 @@ export interface RelayOptions {
   timers?: Partial<SessionTimers>;
   /** Timers of the streamed-speech timeouts (tests move this clock by hand). */
   ttsTimers?: TimerApi;
+  /** Replacements for the Explain call's timers, clock and upstream calls (tests). */
+  explain?: Partial<Omit<ExplainDeps, 'config' | 'limits' | 'log'>>;
   log?: LogFn;
 }
 
@@ -34,6 +38,7 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
   const log = opts.log ?? stdoutLog;
   const limits = new Limits(opts.store ?? new MemoryUsageStore(), config);
   const sessions = new Set<Session>();
+  const calls = new Set<ExplainCall>();
 
   const server = http.createServer((req, res) => {
     try {
@@ -54,6 +59,25 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
     socket.on('error', () => socket.destroy());
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
+      if (url.pathname === '/explain') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          try {
+            const lang = url.searchParams.get('lang') ?? '';
+            const speaker = url.searchParams.get('speaker');
+            const call = new ExplainCall(ws, { lang, ...(speaker ? { speaker } : {}) }, {
+              ...opts.explain,
+              config,
+              limits,
+              log,
+            });
+            calls.add(call);
+            void call.done.then(() => calls.delete(call));
+          } catch {
+            ws.terminate();
+          }
+        });
+        return;
+      }
       if (url.pathname !== '/live') {
         socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
         return;
@@ -95,6 +119,7 @@ export async function startRelay(opts: RelayOptions): Promise<Relay> {
     async close() {
       server.close(); // stop accepting first so no session slips in during the drain
       await Promise.all([...sessions].map((s) => s.close()));
+      await Promise.all([...calls].map((c) => c.close()));
       wss.close();
       server.closeAllConnections();
     },

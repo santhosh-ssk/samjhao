@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   END_WAIT_MS,
+  EXPLAIN_SCHEDULER_CAPS,
   FIRST_CHUNK_WAIT_MS,
   LEAD_S,
   MAX_AHEAD_S,
   MAX_HELD_S,
+  MAX_WAITING,
   StreamScheduler,
   int16ToFloat32,
   parseAudioFrame,
@@ -204,6 +206,63 @@ test('speech made faster than real time waits its turn, so the backlog rule hold
   s.tick();
   assert.deepEqual(played.map((p) => p.id), [0, 2]);
   assert.ok(close(played[1]!.at, 10 + LEAD_S + 3), 'straight after the previous sentence, no lead');
+});
+
+/**
+ * An Explain answer as the relay sends it: 12 steps of 8 s of speech, each step's audio arriving within 2 s (four 2 s
+ * chunks, one every 0.5 s, then `audio_end`), at most two speech requests in flight. Runs the real scheduler on the
+ * hand-moved clocks for two minutes, ticking every 100 ms.
+ */
+function runAnswer(caps?: { maxWaiting?: number; maxHeldS?: number }): { played: PlayOp[]; discarded: number[]; dropped: number } {
+  const played: PlayOp[] = [];
+  const discarded: number[] = [];
+  const clock = { audio: 10, ms: 1_000 };
+  const s = new StreamScheduler(
+    { audioNow: () => clock.audio, nowMs: () => clock.ms, play: (op) => played.push(op), onDiscard: (id) => discarded.push(id) },
+    caps,
+  );
+  // step k's request starts when one of the two slots frees: 0 and 1 at once, 2 and 3 after 2 s, …
+  const startTick = (k: number): number => Math.floor(k / 2) * 20;
+  for (let i = 0; i <= 1_200; i++) {
+    clock.audio = 10 + i / 10;
+    clock.ms = 1_000 + i * 100;
+    for (let k = 0; k < 12; k++) {
+      const since = i - startTick(k);
+      if (since === 0) s.start(k, RATE);
+      if (since > 0 && since <= 20 && since % 5 === 0) s.chunk(k, chunk(2_000, k));
+      if (since === 20) s.end(k);
+    }
+    s.tick();
+  }
+  return { played, discarded, dropped: s.stats().dropped };
+}
+
+test('explain caps: 12 steps of 8 s arriving in 2 s each, two in flight, are all played in order, nothing dropped', () => {
+  const { played, discarded, dropped } = runAnswer(EXPLAIN_SCHEDULER_CAPS);
+  assert.deepEqual(discarded, []);
+  assert.equal(dropped, 0);
+  const order = played.map((p) => p.id).filter((id, i, all) => i === 0 || all[i - 1] !== id);
+  assert.deepEqual(order, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 'every step, in order, each once');
+  for (let k = 0; k < 12; k++) {
+    const samples = played.filter((p) => p.id === k).reduce((n, p) => n + p.samples.length, 0);
+    assert.equal(samples, 8 * RATE, `all 8 s of step ${k}`);
+  }
+  for (let i = 1; i < played.length; i++) {
+    const prev = played[i - 1]!;
+    assert.ok(close(played[i]!.at, prev.at + prev.samples.length / prev.sampleRate), `chunk ${i} follows without a gap`);
+  }
+  assert.ok(EXPLAIN_SCHEDULER_CAPS.maxWaiting >= 12 && EXPLAIN_SCHEDULER_CAPS.maxHeldS >= 180);
+});
+
+test('default caps are unchanged: the same answer loses steps to the backlog and held-audio rules, as /live does', () => {
+  const { played, discarded } = runAnswer();
+  assert.ok(discarded.length > 0, 'steps were discarded');
+  const ids = new Set(played.map((p) => p.id));
+  for (const id of discarded) assert.ok(!ids.has(id), `discarded step ${id} never played`);
+  assert.equal(MAX_WAITING, 3);
+  assert.equal(MAX_HELD_S, 60);
+  // passing no caps and passing the defaults behave the same
+  assert.deepEqual(runAnswer({ maxWaiting: MAX_WAITING, maxHeldS: MAX_HELD_S }).discarded, discarded);
 });
 
 test('Int16 to Float32 at the extremes', () => {

@@ -16,6 +16,18 @@ export const FIRST_CHUNK_WAIT_MS = 25_000;
 export const MAX_WAITING = 3;
 /** Audio held for later sentences, in seconds, in total; beyond it the oldest held sentence is discarded. */
 export const MAX_HELD_S = 60;
+
+/** How much may wait before the oldest is discarded; the defaults (`MAX_WAITING`, `MAX_HELD_S`) keep `/live` live. */
+export interface SchedulerCaps {
+  maxWaiting?: number;
+  maxHeldS?: number;
+}
+
+/**
+ * The Explain call: an answer has at most 12 steps (one playing, at most 11 waiting) of at most 220 characters
+ * (about 16 s of speech each), so no step of an answer is ever discarded.
+ */
+export const EXPLAIN_SCHEDULER_CAPS: Required<SchedulerCaps> = { maxWaiting: 12, maxHeldS: 240 };
 /**
  * The next sentence's turn comes only when less than this much audio is scheduled ahead, so speech made faster than
  * real time waits (and counts toward the backlog) instead of piling up ahead of the video.
@@ -61,8 +73,16 @@ export class StreamScheduler {
   private current: Sentence | null = null;
   private nextTime = 0;
   private readonly counts = new VoiceCounts();
+  private readonly maxWaiting: number;
+  private readonly maxHeldS: number;
 
-  constructor(private readonly hooks: SchedulerHooks) {}
+  constructor(
+    private readonly hooks: SchedulerHooks,
+    caps: SchedulerCaps = {},
+  ) {
+    this.maxWaiting = caps.maxWaiting ?? MAX_WAITING;
+    this.maxHeldS = caps.maxHeldS ?? MAX_HELD_S;
+  }
 
   /**
    * `audio_start`: a sentence is coming; it plays after every lower id it knows of. Ids need not start at 0 or follow
@@ -86,7 +106,7 @@ export class StreamScheduler {
     if (this.current === null) this.advance();
     // staying live matters more than completeness
     const waiting = this.waiting();
-    while (waiting.length > MAX_WAITING) this.discard(waiting.shift()!, 'backlog');
+    while (waiting.length > this.maxWaiting) this.discard(waiting.shift()!, 'backlog');
   }
 
   /** One binary frame's PCM for sentence `id`. */
@@ -102,7 +122,7 @@ export class StreamScheduler {
     }
     s.held.push(samples);
     s.heldSamples += samples.length;
-    while (this.heldSeconds() > MAX_HELD_S) {
+    while (this.heldSeconds() > this.maxHeldS) {
       const oldest = this.waiting().find((w) => w.heldSamples > 0);
       if (!oldest) break;
       this.discard(oldest, 'held_cap');

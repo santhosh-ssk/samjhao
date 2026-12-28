@@ -39,7 +39,7 @@ test('every file the manifest names exists in dist/', () => {
     ...m.content_scripts.flatMap((c: { js: string[] }) => c.js),
   ] as string[];
   for (const f of files) assert.ok(existsSync(`${dist}${f}`), f);
-  for (const f of ['offscreen.html', 'offscreen.js', 'pcm-worklet.js', 'options.js', 'sidepanel.js']) {
+  for (const f of ['offscreen.html', 'offscreen.js', 'pcm-worklet.js', 'options.js', 'sidepanel.js', 'mic.html', 'mic.js']) {
     assert.ok(existsSync(`${dist}${f}`), f);
   }
 });

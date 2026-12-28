@@ -21,7 +21,7 @@ const ALLOWED: Record<Exclude<SenderKind, null>, readonly string[]> = {
   // `frame` are also checked with `mayRecord` and `parseVideoTime` / `parseFrame`
   content: ['getState', 'openSidePanel', 'videoTime', 'frame'],
   offscreen: ['offscreenStatus', 'offscreenRelay', 'offscreenTiming', 'offscreenVoiceStats'],
-  page: ['start', 'stop', 'clearTranscript', 'deleteVideo', 'deleteAllVideos'],
+  page: ['start', 'stop', 'clearTranscript', 'deleteVideo', 'deleteAllVideos', 'videoControl'],
 };
 
 function extensionPath(url: string | undefined, extensionId: string): string | null {
