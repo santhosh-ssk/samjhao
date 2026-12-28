@@ -8,13 +8,18 @@
   },
   "include": [
     "src/fab.ts",
+    "src/frame-keep.ts",
     "src/guard.ts",
+    "src/history.ts",
+    "src/history-read.ts",
+    "src/history-state.ts",
     "src/languages.ts",
     "src/messages.ts",
     "src/panel-view.ts",
     "src/resample.ts",
     "src/settings.ts",
     "src/subtitles.ts",
+    "src/video-key.ts",
     "test"
   ]
 }

@@ -71,3 +71,15 @@ input[type="checkbox"] { accent-color: #ffd54a; width: 18px; height: 18px; margi
 .transcript .t-orig { font-size: 12px; color: #c8c8c8; }
 .transcript .t-main { font-size: 15px; }
 #tJump { margin-top: 8px; }
+.transcript-bar { flex-wrap: wrap; gap: 8px; }
+.transcript .t-time { font-size: 12px; color: #c8c8c8; font-variant-numeric: tabular-nums; }
+.transcript .t-frame img { width: 120px; height: auto; border-radius: 4px; display: block; background: #1e1e24; min-height: 40px; }
+#tVideo { margin-top: 4px; overflow-wrap: anywhere; }
+
+/* history */
+.history { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.history li { border-top: 1px solid rgba(255, 255, 255, 0.15); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.history .h-title { font-weight: 700; overflow-wrap: anywhere; }
+.history .row { flex-wrap: wrap; gap: 8px; }
+button.danger { border-color: #ff6b6b; color: #ff6b6b; }
+button.danger.armed { background: #ff6b6b; color: #111; }

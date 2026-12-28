@@ -19,6 +19,10 @@ export interface Settings {
   audioMode: AudioMode;
   /** The voice persona asked of the relay; `''` is the relay's default. */
   voiceSpeaker: string;
+  /** Remember each video's transcript (and key frames) in this browser's IndexedDB. */
+  remember: boolean;
+  /** With `remember`: also keep key frames of the picture. */
+  keepFrames: boolean;
 }
 
 export const AUTO_LANG = 'auto';
@@ -36,6 +40,8 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   showSubtitles: true,
   audioMode: 'original',
   voiceSpeaker: '',
+  remember: true,
+  keepFrames: true,
 };
 
 const DEV_USER = /^[A-Za-z0-9_-]{1,40}$/;
@@ -87,6 +93,8 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof r.showSubtitles === 'boolean') s.showSubtitles = r.showSubtitles;
   if (r.audioMode === 'original' || r.audioMode === 'translated') s.audioMode = r.audioMode;
   if (isVoiceId(r.voiceSpeaker)) s.voiceSpeaker = r.voiceSpeaker;
+  if (typeof r.remember === 'boolean') s.remember = r.remember;
+  if (typeof r.keepFrames === 'boolean') s.keepFrames = r.keepFrames;
   return s;
 }
 

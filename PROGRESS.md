@@ -132,8 +132,55 @@ Added:
   - README: `TTS_MODEL`, `TTS_SPEAKER` and `TTS_SPEAKERS` must be set together (a persona of another model fails
     upstream with no other sign).
   - Offline tests, one per finding. Not yet tried against Sarvam.
+- Story history (extension only; the relay is unchanged and receives nothing new):
+  - Each video is remembered in the extension's own IndexedDB (`samjhao`): one record per normalised link
+    (`youtube:<id>` for every YouTube form; otherwise origin + path + query without the fragment and tracking
+    parameters), its sentences with the video time they began and were cut, and key frames (JPEG, at most 480 px
+    wide). Nothing is uploaded; `chrome.storage.local` still holds only settings; no new permission.
+  - While live, the content script reports the video's time once a second and on seeked / play / pause, and sends a
+    frame when a 32×18 greyscale thumbnail differs from the last kept one by more than 12 of 255 (at least 4 s apart,
+    at most 300 per video; a protected or cross-origin video records `framesUnavailable`). The service worker writes
+    each sentence when it arrives, stamped with the latest reported time, and corrects its start by the relay's
+    `heardMs` when the timing arrives. Re-watching does not store a sentence twice (same text within 2 s).
+  - `videoTime` and `frame` are accepted only from the live session's own tab (top frame, active page), type-checked
+    and size-capped (frame data URL at most 200 KB, JPEG only, at most 480×960).
+  - Limits: 50 videos (the least recently seen is deleted with its rows), 5,000 sentences per video (oldest dropped),
+    300 frames per video.
+  - Side view: the Transcript tab shows the current video's stored transcript with `m:ss` times and inline frame
+    thumbnails, Copy, Export (JSON), Export with frames, Clear this video; a new History tab lists stored videos with
+    counts, languages and how much is covered in the current subtitle language ("6:40 of 18:40"), with Open, View,
+    Delete and Delete all (each delete asks once more). Settings: "Remember transcripts and key frames on this
+    device" and "Keep key frames", both on by default.
+  - `history-read.ts`: the read interface for the later Explain feature (`getVideo`, `listVideos`, `getSentences`,
+    `getFrames`, `nearestFrame`, `coverage`).
+  - Offline tests on an in-memory store: link normalisation, duplicate rule, frame keep rule, time stamping, guard,
+    eviction and cascade delete, coverage, export shape, `m:ss`, read interface. Not yet tried in a browser.
+  - Independent review: two essential findings fixed before merge (the video time stopped being reported while the
+    tab was hidden, so sentences heard from another tab had no time; a record could keep the previous video's title
+    after a YouTube in-page move: the latest non-empty title now wins). Also fixed: `videoTime` reports under 200 ms
+    apart are dropped, frame base64 must be whole groups, detached thumbnails are no longer observed, "Clear this
+    video" on a past video leaves the live list alone. Deferred items are listed in the review record.
+- Story history, round 2 (independent review fixes; extension only, no new permission or dependency):
+  - The video's link and title come from the tab, not the sender: after YouTube's in-page move from the home page to
+    a video, every video was merged into the home page's record.
+  - Sentences are kept per subtitle language: a re-watch in another language is stored beside the first, and a
+    translated sentence replaces a stored untranslated one (a failed translation is repaired). Coverage counts only
+    translated rows of the asked language.
+  - A record is created only by a video's first sentence, at most 5 new ones a minute per session; video times and
+    frames never create one (frames before the first sentence are held in memory, at most 10). A page changing its
+    link and picture every few seconds can no longer push out the stored videos.
+  - Nothing is stored from an incognito tab; YouTube advertisements (`ad-showing`) are not recorded (no frames, no
+    sentences, no ad length as duration); a frame within 2 s of a stored frame of the same video is not stored again.
+  - Sentence times come from the last minute of reported times: the video time at the cut (`translateMs` before the
+    final arrived), start at the playback rate; a seek or change of video after the cut no longer moves the sentence.
+  - A write that throws part-way aborts the whole transaction; with "Remember" off no link or title is kept in
+    `storage.session`; turning "Remember" off cancels a stored-transcript load in progress.
+  - Offline tests, one per decision, including both reproductions (tab link vs sender link; untranslated, Hindi,
+    Tamil). Not yet tried in a browser.
 
 Next:
+- Load the history build on the host: a YouTube video end to end (transcript times, frames, History, export, delete),
+  a protected video (frames unavailable), re-watching a part (no duplicates), and a service worker restart mid-session.
 - Load and try the extension on the host (YouTube, fullscreen, language switch, relay down, translated voice).
 - Live test of streamed speech against Sarvam: confirm the stream answers raw `linear16` without a header, and read
   the delay line and `session_end` percentiles on real videos.
